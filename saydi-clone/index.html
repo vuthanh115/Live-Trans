@@ -261,6 +261,7 @@
     let workletSilentWatchdog = null;
     let wakeLock = null;
     let isRecording = false;
+    let isStarting = false;
     let lastFinalTime = 0;
     let selectedAudioSource = isMobileDevice ? "mic" : "system";
     let wasapiSupported = true;
@@ -523,14 +524,16 @@
 
       // Create & resume AudioContext synchronously inside tap gesture (required for iOS Safari)
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      audioContext = new AudioCtx();
-      if (audioContext.state !== "running") {
-        audioContext.resume().catch(() => {});
+      const ctx = new AudioCtx();
+      audioContext = ctx;
+      if (ctx.state !== "running") {
+        ctx.resume().catch(() => {});
       }
 
       // iOS Safari can fail with strict channelCount constraint on some devices/AirPods
+      let stream;
       try {
-        mediaStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
@@ -538,8 +541,15 @@
           }
         });
       } catch (constraintErr) {
-        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       }
+
+      // Abort cleanly if user stopped while permission dialog was open
+      if (audioContext !== ctx) {
+        stream.getTracks().forEach(t => t.stop());
+        return false;
+      }
+      mediaStream = stream;
 
       // Ensure mic tracks are enabled
       mediaStream.getAudioTracks().forEach(track => {
@@ -547,26 +557,29 @@
       });
 
       // CRITICAL FOR iOS SAFARI: getUserMedia switches AVAudioSession and can re-suspend AudioContext!
-      if (audioContext.state !== "running") {
-        await audioContext.resume();
+      if (ctx.state !== "running") {
+        await ctx.resume();
       }
-      audioContext.onstatechange = () => {
-        if (isRecording && audioContext && (audioContext.state === "suspended" || audioContext.state === "interrupted")) {
-          audioContext.resume().catch(() => {});
+      if (audioContext !== ctx) return false;
+
+      ctx.onstatechange = () => {
+        if (isRecording && audioContext === ctx && (ctx.state === "suspended" || ctx.state === "interrupted")) {
+          ctx.resume().catch(() => {});
         }
       };
 
       // Retain sourceNode & silentGainNode in outer scope so iOS WebKit GC does not collect them
-      sourceNode = audioContext.createMediaStreamSource(mediaStream);
-      silentGainNode = audioContext.createGain();
+      sourceNode = ctx.createMediaStreamSource(mediaStream);
+      silentGainNode = ctx.createGain();
       silentGainNode.gain.value = 0;
-      silentGainNode.connect(audioContext.destination);
+      silentGainNode.connect(ctx.destination);
 
       let usedWorklet = false;
-      if (audioContext.audioWorklet) {
+      if (ctx.audioWorklet) {
         try {
-          await audioContext.audioWorklet.addModule("/pcm-worklet.js");
-          workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+          await ctx.audioWorklet.addModule("/pcm-worklet.js");
+          if (audioContext !== ctx) return false;
+          workletNode = new AudioWorkletNode(ctx, "pcm-processor");
           let gotAudio = false;
           workletNode.port.onmessage = (event) => {
             const { buffer, rms } = event.data;
@@ -587,9 +600,9 @@
           if (isIOSDevice) {
             workletSilentWatchdog = setTimeout(() => {
               workletSilentWatchdog = null;
-              if (!gotAudio && audioContext && sourceNode) {
-                if (audioContext.state !== "running") {
-                  audioContext.resume().catch(() => {});
+              if (!gotAudio && audioContext === ctx && sourceNode) {
+                if (ctx.state !== "running") {
+                  ctx.resume().catch(() => {});
                 }
                 attachScriptProcessor();
               }
@@ -601,26 +614,34 @@
         }
       }
 
+      if (audioContext !== ctx) return false;
       if (!usedWorklet) {
         attachScriptProcessor();
       }
 
       // Final resume check after wiring the audio graph
-      if (audioContext.state !== "running") {
-        await audioContext.resume();
+      if (ctx.state !== "running") {
+        await ctx.resume();
       }
+      return audioContext === ctx;
     }
 
     async function startLiveTranslation() {
-      if (isRecording) return;
+      if (isRecording || isStarting) return;
+      isStarting = true;
 
       const useMic = (selectedAudioSource === "mic" || selectedAudioSource === "both");
 
       // IMPORTANT FOR iOS SAFARI: Request Mic + unlock AudioContext BEFORE opening WebSocket!
       if (useMic) {
         try {
-          await initMicInUserGesture();
+          const ok = await initMicInUserGesture();
+          if (!ok) {
+            isStarting = false;
+            return;
+          }
         } catch (err) {
+          isStarting = false;
           alert(err.message);
           stopLiveTranslation();
           return;
@@ -659,6 +680,7 @@
           audioContext.resume().catch(() => {});
         }
 
+        isStarting = false;
         isRecording = true;
         requestWakeLock();
         toggleMicBtn.classList.replace("bg-indigo-600", "bg-rose-600");
@@ -704,6 +726,7 @@
     }
 
     function stopLiveTranslation() {
+      isStarting = false;
       isRecording = false;
       wsConfigSent = false;
       releaseWakeLock();
