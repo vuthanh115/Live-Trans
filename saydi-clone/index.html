@@ -245,13 +245,20 @@
   </div>
 
   <script>
-    const isMobileDevice = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    const isMobileDevice = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isIOSDevice = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
     let ws = null;
+    let wsConfigSent = false;
     let audioContext = null;
     let mediaStream = null;
+    let sourceNode = null;
+    let silentGainNode = null;
     let workletNode = null;
     let scriptNode = null;
+    let workletSilentWatchdog = null;
     let wakeLock = null;
     let isRecording = false;
     let lastFinalTime = 0;
@@ -308,55 +315,7 @@
       statusBadgeMobile.className = `text-[11px] px-2 py-0.5 rounded-full ${cls}`;
     }
 
-    // AudioWorklet with built-in iOS Safari resampling (48kHz/44.1kHz -> 16kHz) + 100ms chunking
-    const workletCode = `
-      class ResamplingPCMProcessor extends AudioWorkletProcessor {
-        constructor() {
-          super();
-          this.targetRate = 16000;
-          this.ratio = sampleRate / this.targetRate;
-          this.buffer = [];
-          this.chunkSize = 1600; // 100ms at 16kHz
-        }
-        process(inputs) {
-          const input = inputs[0];
-          if (!input || !input[0]) return true;
-          const channel = input[0];
-
-          if (Math.abs(this.ratio - 1) < 0.01) {
-            for (let i = 0; i < channel.length; i++) {
-              this.buffer.push(channel[i]);
-            }
-          } else {
-            const outLen = Math.floor(channel.length / this.ratio);
-            for (let i = 0; i < outLen; i++) {
-              const srcIdx = i * this.ratio;
-              const idx0 = Math.floor(srcIdx);
-              const idx1 = Math.min(idx0 + 1, channel.length - 1);
-              const frac = srcIdx - idx0;
-              this.buffer.push(channel[idx0] * (1 - frac) + channel[idx1] * frac);
-            }
-          }
-
-          while (this.buffer.length >= this.chunkSize) {
-            const chunk = this.buffer.splice(0, this.chunkSize);
-            const int16Data = new Int16Array(chunk.length);
-            let sumSq = 0;
-            for (let i = 0; i < chunk.length; i++) {
-              const s = Math.max(-1, Math.min(1, chunk[i]));
-              sumSq += s * s;
-              int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-            }
-            const rms = Math.sqrt(sumSq / chunk.length);
-            this.port.postMessage({ buffer: int16Data.buffer, rms }, [int16Data.buffer]);
-          }
-          return true;
-        }
-      }
-      registerProcessor('pcm-processor', ResamplingPCMProcessor);
-    `;
-
-    // Pure JS fallback resampler for older iOS Safari without AudioWorklet
+    // Pure JS fallback resampler (used if AudioWorklet is unavailable or silent on iOS Safari)
     function downsampleFloat32ToInt16(float32Array, srcRate, targetRate = 16000) {
       const ratio = srcRate / targetRate;
       const outLen = Math.max(1, Math.floor(float32Array.length / ratio));
@@ -429,6 +388,9 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && isRecording) {
         requestWakeLock();
+        if (audioContext && audioContext.state !== "running") {
+          audioContext.resume().catch(() => {});
+        }
       }
     });
 
@@ -522,6 +484,35 @@
       return wrapper;
     }
 
+    function handleMicAudioChunk(buffer, rms) {
+      if (selectedAudioSource === "mic") {
+        setLevelMeter(rms * 500);
+      }
+      if (ws && ws.readyState === WebSocket.OPEN && wsConfigSent) {
+        ws.send(buffer);
+      }
+    }
+
+    function attachScriptProcessor() {
+      if (!audioContext || !sourceNode || !silentGainNode) return;
+      if (workletNode) {
+        try { workletNode.port.onmessage = null; workletNode.disconnect(); } catch (e) {}
+        workletNode = null;
+      }
+      if (scriptNode) {
+        try { scriptNode.onaudioprocess = null; scriptNode.disconnect(); } catch (e) {}
+        scriptNode = null;
+      }
+      scriptNode = audioContext.createScriptProcessor(4096, 1, 1);
+      scriptNode.onaudioprocess = (e) => {
+        const input = e.inputBuffer.getChannelData(0);
+        const { buffer, rms } = downsampleFloat32ToInt16(input, audioContext.sampleRate, 16000);
+        handleMicAudioChunk(buffer, rms);
+      };
+      sourceNode.connect(scriptNode);
+      scriptNode.connect(silentGainNode);
+    }
+
     async function initMicInUserGesture() {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         if (!window.isSecureContext) {
@@ -533,54 +524,90 @@
       // Create & resume AudioContext synchronously inside tap gesture (required for iOS Safari)
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       audioContext = new AudioCtx();
-      if (audioContext.state === "suspended") {
-        await audioContext.resume();
+      if (audioContext.state !== "running") {
+        audioContext.resume().catch(() => {});
       }
 
-      mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
+      // iOS Safari can fail with strict channelCount constraint on some devices/AirPods
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+      } catch (constraintErr) {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+
+      // Ensure mic tracks are enabled
+      mediaStream.getAudioTracks().forEach(track => {
+        track.enabled = true;
       });
 
-      const sourceNode = audioContext.createMediaStreamSource(mediaStream);
+      // CRITICAL FOR iOS SAFARI: getUserMedia switches AVAudioSession and can re-suspend AudioContext!
+      if (audioContext.state !== "running") {
+        await audioContext.resume();
+      }
+      audioContext.onstatechange = () => {
+        if (isRecording && audioContext && (audioContext.state === "suspended" || audioContext.state === "interrupted")) {
+          audioContext.resume().catch(() => {});
+        }
+      };
 
+      // Retain sourceNode & silentGainNode in outer scope so iOS WebKit GC does not collect them
+      sourceNode = audioContext.createMediaStreamSource(mediaStream);
+      silentGainNode = audioContext.createGain();
+      silentGainNode.gain.value = 0;
+      silentGainNode.connect(audioContext.destination);
+
+      let usedWorklet = false;
       if (audioContext.audioWorklet) {
-        const blob = new Blob([workletCode], { type: "application/javascript" });
-        const workletUrl = URL.createObjectURL(blob);
-        await audioContext.audioWorklet.addModule(workletUrl);
-        URL.revokeObjectURL(workletUrl);
+        try {
+          await audioContext.audioWorklet.addModule("/pcm-worklet.js");
+          workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+          let gotAudio = false;
+          workletNode.port.onmessage = (event) => {
+            const { buffer, rms } = event.data;
+            if (rms > 0.00001) {
+              gotAudio = true;
+              if (workletSilentWatchdog) {
+                clearTimeout(workletSilentWatchdog);
+                workletSilentWatchdog = null;
+              }
+            }
+            handleMicAudioChunk(buffer, rms);
+          };
+          sourceNode.connect(workletNode);
+          workletNode.connect(silentGainNode);
+          usedWorklet = true;
 
-        workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
-        workletNode.port.onmessage = (event) => {
-          const { buffer, rms } = event.data;
-          if (selectedAudioSource === "mic") {
-            setLevelMeter(rms * 400);
+          // iOS Safari WebKit workaround: if AudioWorklet outputs pure zeros after 2.5s, switch to ScriptProcessor
+          if (isIOSDevice) {
+            workletSilentWatchdog = setTimeout(() => {
+              workletSilentWatchdog = null;
+              if (!gotAudio && audioContext && sourceNode) {
+                if (audioContext.state !== "running") {
+                  audioContext.resume().catch(() => {});
+                }
+                attachScriptProcessor();
+              }
+            }, 2500);
           }
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(buffer);
-          }
-        };
-        sourceNode.connect(workletNode);
-        workletNode.connect(audioContext.destination);
-      } else {
-        // Fallback for older iOS Safari versions
-        scriptNode = audioContext.createScriptProcessor(4096, 1, 1);
-        scriptNode.onaudioprocess = (e) => {
-          const input = e.inputBuffer.getChannelData(0);
-          const { buffer, rms } = downsampleFloat32ToInt16(input, audioContext.sampleRate, 16000);
-          if (selectedAudioSource === "mic") {
-            setLevelMeter(rms * 400);
-          }
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(buffer);
-          }
-        };
-        sourceNode.connect(scriptNode);
-        scriptNode.connect(audioContext.destination);
+        } catch (workletErr) {
+          console.warn("AudioWorklet failed, falling back to ScriptProcessor:", workletErr);
+          usedWorklet = false;
+        }
+      }
+
+      if (!usedWorklet) {
+        attachScriptProcessor();
+      }
+
+      // Final resume check after wiring the audio graph
+      if (audioContext.state !== "running") {
+        await audioContext.resume();
       }
     }
 
@@ -612,6 +639,7 @@
       const [, targetName, targetTTSLang] = document.getElementById("targetLang").value.split("|");
       const devVal = speakerDeviceSelect.value;
 
+      wsConfigSent = false;
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${protocol}//${window.location.host}/ws/translate`);
 
@@ -625,6 +653,11 @@
           context: document.getElementById("contextInput").value,
           glossary: document.getElementById("glossaryInput").value
         }));
+        wsConfigSent = true;
+
+        if (audioContext && audioContext.state !== "running") {
+          audioContext.resume().catch(() => {});
+        }
 
         isRecording = true;
         requestWakeLock();
@@ -672,11 +705,31 @@
 
     function stopLiveTranslation() {
       isRecording = false;
+      wsConfigSent = false;
       releaseWakeLock();
       setLevelMeter(0);
-      if (workletNode) { workletNode.disconnect(); workletNode = null; }
-      if (scriptNode) { scriptNode.disconnect(); scriptNode = null; }
-      if (audioContext) { audioContext.close().catch(() => {}); audioContext = null; }
+      if (workletSilentWatchdog) { clearTimeout(workletSilentWatchdog); workletSilentWatchdog = null; }
+      if (workletNode) {
+        try { workletNode.port.onmessage = null; workletNode.disconnect(); } catch (e) {}
+        workletNode = null;
+      }
+      if (scriptNode) {
+        try { scriptNode.onaudioprocess = null; scriptNode.disconnect(); } catch (e) {}
+        scriptNode = null;
+      }
+      if (sourceNode) {
+        try { sourceNode.disconnect(); } catch (e) {}
+        sourceNode = null;
+      }
+      if (silentGainNode) {
+        try { silentGainNode.disconnect(); } catch (e) {}
+        silentGainNode = null;
+      }
+      if (audioContext) {
+        audioContext.onstatechange = null;
+        audioContext.close().catch(() => {});
+        audioContext = null;
+      }
       if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "stop" }));

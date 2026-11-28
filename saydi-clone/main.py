@@ -247,9 +247,9 @@ class VADSegmenter:
 
     def __init__(
         self,
-        speech_threshold: float = 0.012,
-        silence_sec: float = 0.70,
-        min_speech_sec: float = 0.45,
+        speech_threshold: float = 0.006,
+        silence_sec: float = 0.65,
+        min_speech_sec: float = 0.35,
         max_utterance_sec: float = 7.5,
     ):
         self.speech_threshold = speech_threshold
@@ -413,7 +413,7 @@ QUY TẮC:
         return transcript, translation
     except Exception as e:
         print("Gemini audio error:", e)
-        return "", ""
+        return "", f"[Lỗi Gemini Audio: {str(e)}]"
 
 
 @app.get("/health")
@@ -434,6 +434,11 @@ async def get_manifest():
 @app.get("/icon.svg")
 async def get_icon():
     return FileResponse(BASE_DIR / "icon.svg", media_type="image/svg+xml")
+
+
+@app.get("/pcm-worklet.js")
+async def get_pcm_worklet():
+    return FileResponse(BASE_DIR / "pcm-worklet.js", media_type="application/javascript")
 
 
 @app.get("/api/audio-devices")
@@ -481,8 +486,13 @@ async def websocket_translate(client_ws: WebSocket):
     await client_ws.accept()
 
     try:
-        init_raw = await client_ws.receive_text()
-        config = json.loads(init_raw)
+        config = None
+        while config is None:
+            init_msg = await client_ws.receive()
+            if init_msg.get("type") == "websocket.disconnect":
+                return
+            if "text" in init_msg and init_msg["text"]:
+                config = json.loads(init_msg["text"])
     except Exception:
         await client_ws.close()
         return
@@ -700,6 +710,11 @@ async def websocket_translate(client_ws: WebSocket):
                                 "speaker": speaker_tag,
                                 "transcript": transcript,
                                 "translation": translation,
+                            })
+                        elif translation.startswith("[Lỗi"):
+                            await safe_send_json({
+                                "type": "status",
+                                "message": translation,
                             })
                 except Exception as e:
                     if not stop_event.is_set():
