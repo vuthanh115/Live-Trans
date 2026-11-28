@@ -102,12 +102,16 @@
   </header>
 
   <!-- Mobile View Mode Switcher -->
-  <div class="md:hidden flex items-center justify-between px-3 py-1.5 bg-slate-900/50 border-b border-slate-800 text-[11px] shrink-0">
+  <div class="md:hidden flex items-center justify-between px-3 py-1.5 bg-slate-900/50 border-b border-slate-800 text-[11px] shrink-0 gap-1">
     <div class="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
-      <button id="viewDualBtn" class="px-2.5 py-1 rounded-md bg-slate-800 text-cyan-300 font-medium">Song ngữ</button>
-      <button id="viewTransOnlyBtn" class="px-2.5 py-1 rounded-md text-slate-400">Chỉ bản dịch</button>
+      <button id="viewDualBtn" class="px-2 py-1 rounded-md bg-slate-800 text-cyan-300 font-medium">Song ngữ</button>
+      <button id="viewTransOnlyBtn" class="px-2 py-1 rounded-md text-slate-400">Chỉ bản dịch</button>
     </div>
-    <button id="clearBtnMobile" class="text-slate-400 active:text-white px-2 py-1">Xóa lịch sử</button>
+    <div class="flex items-center gap-1.5">
+      <button id="copyBtnMobile" class="text-slate-300 active:text-white px-1.5 py-1 rounded bg-slate-800/70 border border-slate-700/80">📋 Copy</button>
+      <button id="exportBtnMobile" class="text-cyan-300 active:text-white px-1.5 py-1 rounded bg-slate-800/70 border border-slate-700/80">⬇️ .txt</button>
+      <button id="clearBtnMobile" class="text-slate-400 active:text-white px-1.5 py-1">Xóa</button>
+    </div>
   </div>
 
   <!-- Main Workspace -->
@@ -117,7 +121,11 @@
       <section id="sourcePane" class="flex-1 flex flex-col overflow-hidden bg-slate-950 min-h-0">
         <div class="px-4 md:px-5 py-2 border-b border-slate-800/80 flex items-center justify-between text-[11px] md:text-xs uppercase tracking-wider text-slate-400 bg-slate-900/30 shrink-0">
           <span>Bản gốc (Live)</span>
-          <button id="clearBtn" class="hidden md:inline text-slate-500 hover:text-slate-300 normal-case">Xóa lịch sử</button>
+          <div class="hidden md:flex items-center gap-3 normal-case">
+            <button id="copyBtn" class="text-slate-400 hover:text-slate-200 transition">📋 Copy</button>
+            <button id="exportBtn" class="text-cyan-400 hover:text-cyan-300 transition">⬇️ Tải .txt</button>
+            <button id="clearBtn" class="text-slate-500 hover:text-slate-300 transition">Xóa lịch sử</button>
+          </div>
         </div>
         <div id="sourceFeed" class="flex-1 p-3.5 md:p-5 overflow-y-auto space-y-2.5 md:space-y-3"></div>
         <div class="px-4 md:px-5 py-2.5 bg-slate-900/60 border-t border-slate-800/80 min-h-[44px] md:min-h-[52px] flex items-center shrink-0">
@@ -452,7 +460,104 @@
       window.speechSynthesis.speak(utterance);
     }
 
-    function appendBubble(container, text, isTranslation = false, speaker = "system") {
+    const HISTORY_STORAGE_KEY = "saydi_transcript_history";
+    const MAX_HISTORY_ITEMS = 500;
+    let transcriptHistory = [];
+
+    function saveTranscriptHistory() {
+      try {
+        if (transcriptHistory.length > MAX_HISTORY_ITEMS) {
+          transcriptHistory = transcriptHistory.slice(-MAX_HISTORY_ITEMS);
+        }
+        localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(transcriptHistory));
+      } catch (e) {
+        // Ignore storage quota errors
+      }
+    }
+
+    function restoreTranscriptHistory() {
+      try {
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        if (!raw) return;
+        const items = JSON.parse(raw);
+        if (!Array.isArray(items)) return;
+        transcriptHistory = items;
+        items.forEach(item => {
+          if (item.source) {
+            appendBubble(sourceFeed, item.source, false, item.speaker || "mic", item.time);
+          }
+          if (item.translation) {
+            appendBubble(targetFeed, item.translation, true, item.speaker || "mic", item.time);
+          }
+        });
+      } catch (e) {
+        transcriptHistory = [];
+      }
+    }
+
+    function formatHistoryText() {
+      const nowStr = new Date().toLocaleString("vi-VN");
+      const lines = [`=== Kaka Live — Lịch sử dịch (${nowStr}) ===`, ""];
+      transcriptHistory.forEach(item => {
+        const role = item.speaker === "mic" ? "Micro" : "Loa";
+        lines.push(`[${item.time || "--:--:--"}] (${role})`);
+        if (item.source) lines.push(`Gốc: ${item.source}`);
+        if (item.translation) lines.push(`Dịch: ${item.translation}`);
+        lines.push("");
+      });
+      return lines.join("\n");
+    }
+
+    async function copyHistory(triggerBtn) {
+      if (!transcriptHistory.length) {
+        alert("Chưa có nội dung dịch để copy.");
+        return;
+      }
+      const text = formatHistoryText();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        if (triggerBtn) {
+          const old = triggerBtn.textContent;
+          triggerBtn.textContent = "✓ Đã copy";
+          setTimeout(() => { triggerBtn.textContent = old; }, 1200);
+        }
+      } catch (e) {
+        alert("Không thể copy tự động trên trình duyệt này. Hãy dùng nút Tải .txt.");
+      }
+    }
+
+    function exportHistory() {
+      if (!transcriptHistory.length) {
+        alert("Chưa có nội dung dịch để tải xuống.");
+        return;
+      }
+      const text = formatHistoryText();
+      const blob = new Blob(["\uFEFF" + text], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const now = new Date();
+      const pad = n => String(n).padStart(2, "0");
+      const fname = `kaka-live-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.txt`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function appendBubble(container, text, isTranslation = false, speaker = "system", timeStr = null) {
       const wrapper = document.createElement("div");
       wrapper.className = isTranslation
         ? "p-3 md:p-3.5 rounded-xl bg-cyan-950/30 border border-cyan-800/40 text-cyan-100 text-sm md:text-base leading-relaxed shadow-sm"
@@ -472,7 +577,7 @@
 
       const time = document.createElement("span");
       time.className = "text-slate-500";
-      time.textContent = new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      time.textContent = timeStr || new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
       meta.appendChild(badge);
       meta.appendChild(time);
@@ -708,11 +813,38 @@
           lastFinalTime = performance.now();
           interimText.textContent = "Đang lắng nghe...";
           interimText.classList.add("italic", "text-slate-400");
-          appendBubble(sourceFeed, data.transcript, false, data.speaker);
+          const timeStr = new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+          appendBubble(sourceFeed, data.transcript, false, data.speaker, timeStr);
+          transcriptHistory.push({
+            time: timeStr,
+            speaker: data.speaker || "mic",
+            source: data.transcript,
+            translation: ""
+          });
+          saveTranscriptHistory();
         } else if (data.type === "final_translation") {
           const latency = Math.round(performance.now() - lastFinalTime);
           latencyIndicator.textContent = `Độ trễ: ${latency} ms`;
-          appendBubble(targetFeed, data.translation, true, data.speaker);
+          const timeStr = new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+          appendBubble(targetFeed, data.translation, true, data.speaker, timeStr);
+          let matched = null;
+          for (let i = transcriptHistory.length - 1; i >= 0; i--) {
+            if (!transcriptHistory[i].translation && (!data.transcript || transcriptHistory[i].source === data.transcript)) {
+              matched = transcriptHistory[i];
+              break;
+            }
+          }
+          if (matched) {
+            matched.translation = data.translation;
+          } else {
+            transcriptHistory.push({
+              time: timeStr,
+              speaker: data.speaker || "mic",
+              source: data.transcript || "",
+              translation: data.translation
+            });
+          }
+          saveTranscriptHistory();
           speakText(data.translation, targetTTSLang);
         } else if (data.type === "error") {
           alert(data.message);
@@ -819,9 +951,15 @@
     function clearFeeds() {
       sourceFeed.innerHTML = "";
       targetFeed.innerHTML = "";
+      transcriptHistory = [];
+      localStorage.removeItem(HISTORY_STORAGE_KEY);
     }
     document.getElementById("clearBtn").addEventListener("click", clearFeeds);
     document.getElementById("clearBtnMobile").addEventListener("click", clearFeeds);
+    document.getElementById("copyBtn").addEventListener("click", (e) => copyHistory(e.currentTarget));
+    document.getElementById("copyBtnMobile").addEventListener("click", (e) => copyHistory(e.currentTarget));
+    document.getElementById("exportBtn").addEventListener("click", exportHistory);
+    document.getElementById("exportBtnMobile").addEventListener("click", exportHistory);
 
     // Mobile View Mode Toggle (Dual vs Translation-Only)
     const sourcePane = document.getElementById("sourcePane");
@@ -890,6 +1028,7 @@
 
     // Boot
     (async () => {
+      restoreTranscriptHistory();
       await loadAudioDevices();
       const ready = await loadConfigStatus();
       // Only auto-start on desktop system-audio mode (iOS requires user tap for mic)
