@@ -45,7 +45,10 @@ gemini_client: Optional[genai.Client] = None
 def init_gemini_client():
     global gemini_client
     if GEMINI_API_KEY and "your_gemini" not in GEMINI_API_KEY:
-        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        if GEMINI_API_KEY.startswith("AQ."):
+            gemini_client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
+        else:
+            gemini_client = genai.Client(api_key=GEMINI_API_KEY)
     else:
         gemini_client = None
 
@@ -247,10 +250,10 @@ class VADSegmenter:
 
     def __init__(
         self,
-        speech_threshold: float = 0.006,
-        silence_sec: float = 0.65,
+        speech_threshold: float = 0.010,
+        silence_sec: float = 0.60,
         min_speech_sec: float = 0.35,
-        max_utterance_sec: float = 7.5,
+        max_utterance_sec: float = 6.0,
     ):
         self.speech_threshold = speech_threshold
         self.silence_sec = silence_sec
@@ -343,13 +346,19 @@ Câu cần dịch ngay bây giờ:
 {text}"""
 
     try:
+        thinking_kwargs = (
+            {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+            if hasattr(types, "ThinkingConfig")
+            else {}
+        )
         response = await gemini_client.aio.models.generate_content(
             model="gemini-2.5-flash",
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=build_system_prompt(source_lang, target_lang, context, glossary),
                 temperature=0.2,
-                max_output_tokens=512,
+                max_output_tokens=1024,
+                **thinking_kwargs,
             ),
         )
         translated = response.text.strip()
@@ -392,6 +401,11 @@ QUY TẮC:
 - Không thêm giải thích hay chú thích ngoài JSON."""
 
     try:
+        thinking_kwargs = (
+            {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+            if hasattr(types, "ThinkingConfig")
+            else {}
+        )
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
         response = await gemini_client.aio.models.generate_content(
             model="gemini-2.5-flash",
@@ -399,7 +413,8 @@ QUY TẮC:
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=0.1,
-                max_output_tokens=512,
+                max_output_tokens=1024,
+                **thinking_kwargs,
             ),
         )
         raw = (response.text or "").strip()
@@ -715,6 +730,17 @@ async def websocket_translate(client_ws: WebSocket):
                             await safe_send_json({
                                 "type": "status",
                                 "message": translation,
+                            })
+                            await safe_send_json({
+                                "type": "interim",
+                                "speaker": speaker_tag,
+                                "transcript": translation,
+                            })
+                        else:
+                            await safe_send_json({
+                                "type": "interim",
+                                "speaker": speaker_tag,
+                                "transcript": "Đang lắng nghe...",
                             })
                 except Exception as e:
                     if not stop_event.is_set():
