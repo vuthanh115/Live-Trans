@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: saydi-live-translator
+    runtime: python
+    plan: free
+    buildCommand: pip install -r saydi-clone/requirements-cloud.txt
+    startCommand: uvicorn main:app --app-dir saydi-clone --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="vi" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Saydi Live" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <title>Saydi AI Clone — Live Meeting Translator</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    @keyframes pulse-ring {
+      0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+      70% { transform: scale(1); box-shadow: 0 0 0 12px rgba(239, 68, 68, 0); }
+      100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+    }
+    .recording-pulse { animation: pulse-ring 1.5s infinite; }
+    .safe-top { padding-top: env(safe-area-inset-top); }
+    .safe-bottom { padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); }
+    body { -webkit-tap-highlight-color: transparent; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 h-[100dvh] flex flex-col font-sans overflow-hidden">
+
+  <!-- Top Navbar -->
+  <header class="border-b border-slate-800 bg-slate-900/90 px-3 md:px-5 py-2 md:py-0 md:h-14 flex flex-col md:flex-row md:items-center justify-between gap-2 shrink-0 safe-top">
+    <!-- Row 1: Brand + Actions -->
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="w-7 h-7 md:w-8 md:h-8 rounded-lg bg-gradient-to-tr from-indigo-500 to-cyan-400 flex items-center justify-center font-bold text-slate-950 text-sm">S</div>
+        <span class="font-semibold text-sm md:text-base tracking-tight">Saydi <span class="text-[10px] md:text-[11px] font-normal text-cyan-400 bg-cyan-950/60 border border-cyan-800/50 px-1.5 py-0.5 rounded-full ml-0.5">Live</span></span>
+      </div>
+
+      <!-- Mobile Right Controls -->
+      <div class="flex items-center gap-1.5 md:hidden">
+        <span id="statusBadgeMobile" class="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Sẵn sàng</span>
+        <button id="openContextDrawerBtn" class="text-xs px-2 py-1 rounded-lg bg-slate-800 active:bg-slate-700 text-cyan-300 border border-slate-700">🧠 Ngữ cảnh</button>
+        <button id="openSettingsBtnMobile" class="text-xs px-2 py-1 rounded-lg bg-slate-800 active:bg-slate-700 text-slate-200 border border-slate-700">⚙️</button>
+      </div>
+    </div>
+
+    <!-- Row 2 (Mobile) / Center (Desktop): Language Selectors -->
+    <div class="flex items-center justify-between md:justify-center gap-1.5 md:gap-2.5 text-xs">
+      <div class="flex-1 md:flex-initial flex items-center gap-1 bg-slate-800/80 px-2 py-1.5 rounded-lg border border-slate-700 min-w-0">
+        <span class="text-slate-400 shrink-0">Nghe:</span>
+        <select id="sourceLang" class="bg-transparent font-medium text-slate-100 focus:outline-none w-full truncate">
+          <option value="en|Tiếng Anh|en-US" class="bg-slate-900" selected>English</option>
+          <option value="vi|Tiếng Việt|vi-VN" class="bg-slate-900">Tiếng Việt</option>
+          <option value="ja|Tiếng Nhật|ja-JP" class="bg-slate-900">日本語</option>
+          <option value="ko|Tiếng Hàn|ko-KR" class="bg-slate-900">한국어</option>
+          <option value="zh|Tiếng Trung|zh-CN" class="bg-slate-900">中文</option>
+          <option value="multi|Đa ngôn ngữ|en-US" class="bg-slate-900">Auto</option>
+        </select>
+      </div>
+
+      <button id="swapBtn" title="Đảo ngôn ngữ" class="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 shrink-0 transition">⇄</button>
+
+      <div class="flex-1 md:flex-initial flex items-center gap-1 bg-slate-800/80 px-2 py-1.5 rounded-lg border border-slate-700 min-w-0">
+        <span class="text-slate-400 shrink-0">Dịch:</span>
+        <select id="targetLang" class="bg-transparent font-medium text-cyan-400 focus:outline-none w-full truncate">
+          <option value="vi|Tiếng Việt|vi-VN" class="bg-slate-900" selected>Tiếng Việt</option>
+          <option value="en|Tiếng Anh|en-US" class="bg-slate-900">English</option>
+          <option value="ja|Tiếng Nhật|ja-JP" class="bg-slate-900">日本語</option>
+          <option value="ko|Tiếng Hàn|ko-KR" class="bg-slate-900">한국어</option>
+          <option value="zh|Tiếng Trung|zh-CN" class="bg-slate-900">中文</option>
+        </select>
+      </div>
+
+      <label title="Đọc bản dịch bằng giọng nói" class="md:hidden flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer bg-slate-800/70 px-2 py-1.5 rounded-lg border border-slate-700 shrink-0">
+        <input type="checkbox" id="ttsToggleMobile" class="accent-cyan-400" />
+        <span>TTS</span>
+      </label>
+    </div>
+
+    <!-- Desktop Right Controls -->
+    <div class="hidden md:flex items-center gap-2 shrink-0">
+      <label title="Bật tự động dịch ngay khi mở trang web" class="hidden lg:flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer bg-slate-800/70 px-2.5 py-1.5 rounded-lg border border-slate-700">
+        <input type="checkbox" id="autoStartToggle" class="accent-cyan-400" />
+        <span>Tự dịch khi mở</span>
+      </label>
+
+      <label title="Đọc bản dịch bằng giọng nói (nên tắt khi thu loa máy tính để tránh vòng lặp)" class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer bg-slate-800/70 px-2.5 py-1.5 rounded-lg border border-slate-700">
+        <input type="checkbox" id="ttsToggle" class="accent-cyan-400" />
+        <span>TTS</span>
+      </label>
+
+      <button id="openSettingsBtn" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition flex items-center gap-1.5">
+        <span>⚙️</span>
+        <span id="keyStatusText">API Key</span>
+      </button>
+
+      <span id="statusBadge" class="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Sẵn sàng</span>
+    </div>
+  </header>
+
+  <!-- Mobile View Mode Switcher -->
+  <div class="md:hidden flex items-center justify-between px-3 py-1.5 bg-slate-900/50 border-b border-slate-800 text-[11px] shrink-0">
+    <div class="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
+      <button id="viewDualBtn" class="px-2.5 py-1 rounded-md bg-slate-800 text-cyan-300 font-medium">Song ngữ</button>
+      <button id="viewTransOnlyBtn" class="px-2.5 py-1 rounded-md text-slate-400">Chỉ bản dịch</button>
+    </div>
+    <button id="clearBtnMobile" class="text-slate-400 active:text-white px-2 py-1">Xóa lịch sử</button>
+  </div>
+
+  <!-- Main Workspace -->
+  <div class="flex-1 flex overflow-hidden relative min-h-0">
+    <main class="flex-1 flex flex-col md:grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-800 overflow-hidden min-h-0">
+      <!-- Pane 1: Original Speech -->
+      <section id="sourcePane" class="flex-1 flex flex-col overflow-hidden bg-slate-950 min-h-0">
+        <div class="px-4 md:px-5 py-2 border-b border-slate-800/80 flex items-center justify-between text-[11px] md:text-xs uppercase tracking-wider text-slate-400 bg-slate-900/30 shrink-0">
+          <span>Bản gốc (Live)</span>
+          <button id="clearBtn" class="hidden md:inline text-slate-500 hover:text-slate-300 normal-case">Xóa lịch sử</button>
+        </div>
+        <div id="sourceFeed" class="flex-1 p-3.5 md:p-5 overflow-y-auto space-y-2.5 md:space-y-3"></div>
+        <div class="px-4 md:px-5 py-2.5 bg-slate-900/60 border-t border-slate-800/80 min-h-[44px] md:min-h-[52px] flex items-center shrink-0">
+          <p id="interimText" class="text-xs md:text-sm text-slate-400 italic line-clamp-2">Nhấn "Bắt đầu dịch Live" để nghe và dịch trực tiếp...</p>
+        </div>
+      </section>
+
+      <!-- Pane 2: AI Context Translation -->
+      <section id="targetPane" class="flex-1 flex flex-col overflow-hidden bg-slate-900/20 min-h-0">
+        <div class="px-4 md:px-5 py-2 border-b border-slate-800/80 flex items-center justify-between text-[11px] md:text-xs uppercase tracking-wider text-cyan-400 bg-slate-900/30 shrink-0">
+          <span>Bản dịch AI</span>
+          <span class="text-[10px] md:text-[11px] text-slate-500 normal-case">Gemini 2.5 Flash</span>
+        </div>
+        <div id="targetFeed" class="flex-1 p-3.5 md:p-5 overflow-y-auto space-y-2.5 md:space-y-3"></div>
+        <div class="px-4 md:px-5 py-2 bg-slate-900/60 border-t border-slate-800/80 min-h-[40px] md:min-h-[52px] flex items-center justify-between shrink-0 gap-2">
+          <span id="latencyIndicator" class="text-[11px] md:text-xs text-slate-500 shrink-0">Độ trễ: -- ms</span>
+          <span id="activeDeviceInfo" class="text-[11px] md:text-xs text-slate-500 truncate">Nguồn: Tự động</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Backdrop for Mobile Context Drawer -->
+    <div id="contextBackdrop" class="fixed inset-0 bg-black/60 backdrop-blur-xs z-30 hidden md:hidden"></div>
+
+    <!-- Right Sidebar / Mobile Drawer: AI Context Engine -->
+    <aside id="contextSidebar" class="fixed md:static inset-y-0 right-0 z-40 w-[86vw] max-w-xs md:w-80 border-l border-slate-800 bg-slate-900 md:bg-slate-900/50 p-4 flex flex-col gap-4 shrink-0 overflow-y-auto transform translate-x-full md:translate-x-0 transition-transform duration-200 safe-top safe-bottom">
+      <div class="flex items-start justify-between">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-200 flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-cyan-400"></span>
+            AI Context Engine
+          </h2>
+          <p class="text-xs text-slate-400 mt-1">Nhồi ngữ cảnh & từ điển chuyên ngành để AI dịch chuẩn xác.</p>
+        </div>
+        <button id="closeContextDrawerBtn" class="md:hidden text-slate-400 hover:text-white text-lg px-1">✕</button>
+      </div>
+
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-slate-300">Ngữ cảnh cuộc họp / Dự án</label>
+        <textarea id="contextInput" rows="3" placeholder="VD: Họp kỹ thuật kết cấu thép nhà xưởng công nghiệp..."
+          class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-sm md:text-xs text-slate-200 focus:outline-none focus:border-cyan-500"></textarea>
+      </div>
+
+      <div class="space-y-1.5 flex-1 flex flex-col min-h-[140px]">
+        <label class="text-xs font-medium text-slate-300">Từ điển thuật ngữ (Custom Dictionary)</label>
+        <textarea id="glossaryInput" placeholder="Mỗi dòng 1 thuật ngữ:&#10;kèo thép tiền chế = PEB frame&#10;cừ Larsen = sheet pile&#10;bản vẽ thi công = shop drawing"
+          class="w-full flex-1 bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-sm md:text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"></textarea>
+      </div>
+
+      <button id="applyContextBtn" class="w-full py-2.5 md:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-medium text-cyan-300 transition">
+        Cập nhật ngữ cảnh ngay
+      </button>
+    </aside>
+  </div>
+
+  <!-- Bottom Control Bar -->
+  <footer class="border-t border-slate-800 bg-slate-900 px-3 md:px-6 pt-2.5 md:py-3 flex flex-col md:flex-row items-center justify-between gap-2.5 md:gap-4 shrink-0 safe-bottom">
+    <!-- Source Picker -->
+    <div class="flex items-center justify-center md:justify-start gap-2 w-full md:w-auto">
+      <div class="flex items-center bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px] md:text-xs w-full md:w-auto justify-between">
+        <button data-source="system" class="source-btn flex-1 md:flex-initial px-2.5 md:px-3 py-1.5 rounded-md text-slate-400 hover:text-slate-200 transition">🔊 Loa PC</button>
+        <button data-source="both" class="source-btn flex-1 md:flex-initial px-2.5 md:px-3 py-1.5 rounded-md text-slate-400 hover:text-slate-200 transition">🎧 2 chiều</button>
+        <button data-source="mic" class="source-btn flex-1 md:flex-initial px-2.5 md:px-3 py-1.5 rounded-md text-slate-400 hover:text-slate-200 transition">🎙️ Micro</button>
+      </div>
+
+      <select id="speakerDeviceSelect" class="hidden xl:block bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 max-w-[210px] focus:outline-none focus:border-cyan-500">
+        <option value="">Loa mặc định Windows</option>
+      </select>
+    </div>
+
+    <!-- Main Start/Stop Button + Mobile Audio Meter -->
+    <div class="flex items-center justify-between md:justify-center gap-3 w-full md:w-auto">
+      <button id="toggleMicBtn" class="flex-1 md:flex-initial flex items-center justify-center gap-2.5 px-6 md:px-7 py-2.5 md:py-3 rounded-full bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] text-white text-sm md:text-base font-medium shadow-lg shadow-indigo-950/50 transition">
+        <span id="micDot" class="w-3 h-3 rounded-full bg-white shrink-0"></span>
+        <span id="micBtnText">Bắt đầu dịch Live</span>
+      </button>
+
+      <!-- Mobile compact VU meter -->
+      <div class="flex md:hidden items-center gap-1.5 shrink-0">
+        <div class="w-14 h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+          <div id="audioLevelBarMobile" class="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-75" style="width: 0%"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Desktop VU Meter -->
+    <div class="hidden md:flex items-center gap-2.5 w-40 justify-end">
+      <span class="text-[11px] text-slate-400">Âm thanh</span>
+      <div class="w-24 h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+        <div id="audioLevelBar" class="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-75" style="width: 0%"></div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- API Key Settings Modal -->
+  <div id="settingsModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden items-center justify-center z-50 p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 md:p-6 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-semibold text-white">Cấu hình API Keys</h3>
+        <button id="closeSettingsBtn" class="text-slate-400 hover:text-white text-lg">✕</button>
+      </div>
+      <p class="text-xs text-slate-400">Key được lưu vào file <code class="text-cyan-300">saydi-clone/.env</code> và áp dụng ngay không cần khởi động lại server.</p>
+
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-slate-300 flex justify-between">
+          <span>Deepgram API Key</span>
+          <span id="dgKeyBadge" class="text-[11px] text-slate-500"></span>
+        </label>
+        <input id="dgKeyInput" type="password" placeholder="Nhập Deepgram API Key mới..."
+          class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm md:text-xs text-slate-100 focus:outline-none focus:border-cyan-500" />
+      </div>
+
+      <div class="space-y-1.5">
+        <label class="text-xs font-medium text-slate-300 flex justify-between">
+          <span>Gemini API Key</span>
+          <span id="geminiKeyBadge" class="text-[11px] text-slate-500"></span>
+        </label>
+        <input id="geminiKeyInput" type="password" placeholder="Nhập Gemini API Key mới..."
+          class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm md:text-xs text-slate-100 focus:outline-none focus:border-cyan-500" />
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2">
+        <button id="cancelSettingsBtn" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300">Đóng</button>
+        <button id="saveSettingsBtn" class="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-medium text-white">Lưu cấu hình</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const isMobileDevice = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
+    let ws = null;
+    let audioContext = null;
+    let mediaStream = null;
+    let workletNode = null;
+    let scriptNode = null;
+    let wakeLock = null;
+    let isRecording = false;
+    let lastFinalTime = 0;
+    let selectedAudioSource = isMobileDevice ? "mic" : "system";
+    let wasapiSupported = true;
+
+    const toggleMicBtn = document.getElementById("toggleMicBtn");
+    const micBtnText = document.getElementById("micBtnText");
+    const micDot = document.getElementById("micDot");
+    const statusBadge = document.getElementById("statusBadge");
+    const statusBadgeMobile = document.getElementById("statusBadgeMobile");
+    const sourceFeed = document.getElementById("sourceFeed");
+    const targetFeed = document.getElementById("targetFeed");
+    const interimText = document.getElementById("interimText");
+    const latencyIndicator = document.getElementById("latencyIndicator");
+    const activeDeviceInfo = document.getElementById("activeDeviceInfo");
+    const audioLevelBar = document.getElementById("audioLevelBar");
+    const audioLevelBarMobile = document.getElementById("audioLevelBarMobile");
+    const speakerDeviceSelect = document.getElementById("speakerDeviceSelect");
+    const ttsToggle = document.getElementById("ttsToggle");
+    const ttsToggleMobile = document.getElementById("ttsToggleMobile");
+    const autoStartToggle = document.getElementById("autoStartToggle");
+
+    // Sync desktop & mobile TTS toggles
+    function syncTTS(checked) {
+      ttsToggle.checked = checked;
+      ttsToggleMobile.checked = checked;
+    }
+    ttsToggle.addEventListener("change", () => syncTTS(ttsToggle.checked));
+    ttsToggleMobile.addEventListener("change", () => syncTTS(ttsToggleMobile.checked));
+
+    // Restore saved preferences
+    document.getElementById("contextInput").value = localStorage.getItem("saydi_context") || "";
+    document.getElementById("glossaryInput").value = localStorage.getItem("saydi_glossary") || "";
+    autoStartToggle.checked = localStorage.getItem("saydi_autostart") === "true";
+
+    autoStartToggle.addEventListener("change", () => {
+      localStorage.setItem("saydi_autostart", String(autoStartToggle.checked));
+    });
+
+    function setLevelMeter(percent) {
+      const w = `${Math.min(100, Math.max(0, Math.round(percent)))}%`;
+      audioLevelBar.style.width = w;
+      audioLevelBarMobile.style.width = w;
+    }
+
+    function setStatus(text, isLive = false) {
+      const cls = isLive
+        ? "bg-emerald-950 text-emerald-400 border border-emerald-800"
+        : "bg-slate-800 text-slate-400 border border-slate-700";
+      statusBadge.textContent = text;
+      statusBadge.className = `text-xs px-2.5 py-1 rounded-full ${cls}`;
+      statusBadgeMobile.textContent = text;
+      statusBadgeMobile.className = `text-[11px] px-2 py-0.5 rounded-full ${cls}`;
+    }
+
+    // AudioWorklet with built-in iOS Safari resampling (48kHz/44.1kHz -> 16kHz) + 100ms chunking
+    const workletCode = `
+      class ResamplingPCMProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.targetRate = 16000;
+          this.ratio = sampleRate / this.targetRate;
+          this.buffer = [];
+          this.chunkSize = 1600; // 100ms at 16kHz
+        }
+        process(inputs) {
+          const input = inputs[0];
+          if (!input || !input[0]) return true;
+          const channel = input[0];
+
+          if (Math.abs(this.ratio - 1) < 0.01) {
+            for (let i = 0; i < channel.length; i++) {
+              this.buffer.push(channel[i]);
+            }
+          } else {
+            const outLen = Math.floor(channel.length / this.ratio);
+            for (let i = 0; i < outLen; i++) {
+              const srcIdx = i * this.ratio;
+              const idx0 = Math.floor(srcIdx);
+              const idx1 = Math.min(idx0 + 1, channel.length - 1);
+              const frac = srcIdx - idx0;
+              this.buffer.push(channel[idx0] * (1 - frac) + channel[idx1] * frac);
+            }
+          }
+
+          while (this.buffer.length >= this.chunkSize) {
+            const chunk = this.buffer.splice(0, this.chunkSize);
+            const int16Data = new Int16Array(chunk.length);
+            let sumSq = 0;
+            for (let i = 0; i < chunk.length; i++) {
+              const s = Math.max(-1, Math.min(1, chunk[i]));
+              sumSq += s * s;
+              int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+            }
+            const rms = Math.sqrt(sumSq / chunk.length);
+            this.port.postMessage({ buffer: int16Data.buffer, rms }, [int16Data.buffer]);
+          }
+          return true;
+        }
+      }
+      registerProcessor('pcm-processor', ResamplingPCMProcessor);
+    `;
+
+    // Pure JS fallback resampler for older iOS Safari without AudioWorklet
+    function downsampleFloat32ToInt16(float32Array, srcRate, targetRate = 16000) {
+      const ratio = srcRate / targetRate;
+      const outLen = Math.max(1, Math.floor(float32Array.length / ratio));
+      const int16Data = new Int16Array(outLen);
+      let sumSq = 0;
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const idx0 = Math.floor(srcIdx);
+        const idx1 = Math.min(idx0 + 1, float32Array.length - 1);
+        const frac = srcIdx - idx0;
+        const s = Math.max(-1, Math.min(1, float32Array[idx0] * (1 - frac) + float32Array[idx1] * frac));
+        sumSq += s * s;
+        int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return { buffer: int16Data.buffer, rms: Math.sqrt(sumSq / outLen) };
+    }
+
+    function setAudioSource(mode, shouldRestart = true) {
+      selectedAudioSource = mode;
+      document.querySelectorAll(".source-btn").forEach(btn => {
+        const active = btn.dataset.source === mode;
+        btn.className = active
+          ? "source-btn flex-1 md:flex-initial px-2.5 md:px-3 py-1.5 rounded-md bg-cyan-600 text-white font-medium transition"
+          : "source-btn flex-1 md:flex-initial px-2.5 md:px-3 py-1.5 rounded-md text-slate-400 hover:text-slate-200 transition";
+      });
+
+      speakerDeviceSelect.disabled = (mode === "mic");
+      speakerDeviceSelect.classList.toggle("opacity-40", mode === "mic");
+
+      // Prevent feedback loop when capturing system speaker audio
+      if (mode === "system" || mode === "both") {
+        syncTTS(false);
+      }
+
+      const labels = {
+        system: "Nguồn: Loa PC (WASAPI)",
+        both: "Nguồn: Loa PC + Micro",
+        mic: isMobileDevice ? "Nguồn: Micro iPhone/Mobile" : "Nguồn: Micro trình duyệt"
+      };
+      activeDeviceInfo.textContent = labels[mode];
+
+      if (shouldRestart && isRecording) {
+        stopLiveTranslation();
+        setTimeout(startLiveTranslation, 250);
+      }
+    }
+
+    document.querySelectorAll(".source-btn").forEach(btn => {
+      btn.addEventListener("click", () => setAudioSource(btn.dataset.source, true));
+    });
+
+    // Wake Lock (keep iPhone screen awake during meeting)
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) {
+          wakeLock = await navigator.wakeLock.request("screen");
+        }
+      } catch (e) {
+        // Ignore if unsupported or battery saver blocks it
+      }
+    }
+
+    function releaseWakeLock() {
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && isRecording) {
+        requestWakeLock();
+      }
+    });
+
+    async function loadAudioDevices() {
+      try {
+        const res = await fetch("/api/audio-devices");
+        const data = await res.json();
+        wasapiSupported = Boolean(data.wasapi_supported);
+        speakerDeviceSelect.innerHTML = `<option value="">Loa mặc định Windows</option>`;
+        if (data.devices && data.devices.length) {
+          data.devices.forEach(d => {
+            const opt = document.createElement("option");
+            opt.value = d.index;
+            opt.textContent = (d.is_default ? "★ " : "") + d.name.replace(" [Loopback]", "");
+            speakerDeviceSelect.appendChild(opt);
+          });
+        }
+        if (!wasapiSupported) {
+          selectedAudioSource = "mic";
+        }
+        setAudioSource(selectedAudioSource, false);
+      } catch (e) {
+        setAudioSource(selectedAudioSource, false);
+      }
+    }
+
+    async function loadConfigStatus() {
+      try {
+        const res = await fetch("/api/config");
+        const cfg = await res.json();
+        const ready = cfg.deepgram_configured && cfg.gemini_configured;
+        const keyStatusText = document.getElementById("keyStatusText");
+        keyStatusText.textContent = ready ? "API Key ✓" : "Chưa có Key";
+        keyStatusText.className = ready ? "text-emerald-400" : "text-amber-400";
+
+        document.getElementById("dgKeyBadge").textContent = cfg.deepgram_configured
+          ? `Đã lưu (${cfg.deepgram_masked})`
+          : "Chưa cấu hình";
+        document.getElementById("geminiKeyBadge").textContent = cfg.gemini_configured
+          ? `Đã lưu (${cfg.gemini_masked})`
+          : "Chưa cấu hình";
+        return ready;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function speakText(text, langCode) {
+      if (!ttsToggle.checked || !text || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = langCode;
+      utterance.rate = 1.05;
+      window.speechSynthesis.speak(utterance);
+    }
+
+    function appendBubble(container, text, isTranslation = false, speaker = "system") {
+      const wrapper = document.createElement("div");
+      wrapper.className = isTranslation
+        ? "p-3 md:p-3.5 rounded-xl bg-cyan-950/30 border border-cyan-800/40 text-cyan-100 text-sm md:text-base leading-relaxed shadow-sm"
+        : "p-3 md:p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 text-sm md:text-base leading-relaxed";
+
+      const meta = document.createElement("div");
+      meta.className = "flex items-center justify-between text-[11px] mb-1";
+
+      const badge = document.createElement("span");
+      if (speaker === "mic") {
+        badge.className = "text-emerald-400 font-medium";
+        badge.textContent = isMobileDevice ? "🎙️ Micro iPhone" : "🎙️ Bạn";
+      } else {
+        badge.className = "text-amber-400 font-medium";
+        badge.textContent = "🔊 Cuộc họp (Loa)";
+      }
+
+      const time = document.createElement("span");
+      time.className = "text-slate-500";
+      time.textContent = new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+      meta.appendChild(badge);
+      meta.appendChild(time);
+
+      const body = document.createElement("div");
+      body.textContent = text;
+
+      wrapper.appendChild(meta);
+      wrapper.appendChild(body);
+      container.appendChild(wrapper);
+      container.scrollTop = container.scrollHeight;
+      return wrapper;
+    }
+
+    async function initMicInUserGesture() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        if (!window.isSecureContext) {
+          throw new Error("iPhone/Safari bắt buộc mở qua HTTPS (https://...) để dùng Micro. Nếu muốn dùng trên Wi-Fi HTTP, hãy chọn chế độ '🔊 Loa PC'.");
+        }
+        throw new Error("Trình duyệt không hỗ trợ truy cập Micro.");
+      }
+
+      // Create & resume AudioContext synchronously inside tap gesture (required for iOS Safari)
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      audioContext = new AudioCtx();
+      if (audioContext.state === "suspended") {
+        await audioContext.resume();
+      }
+
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+
+      const sourceNode = audioContext.createMediaStreamSource(mediaStream);
+
+      if (audioContext.audioWorklet) {
+        const blob = new Blob([workletCode], { type: "application/javascript" });
+        const workletUrl = URL.createObjectURL(blob);
+        await audioContext.audioWorklet.addModule(workletUrl);
+        URL.revokeObjectURL(workletUrl);
+
+        workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+        workletNode.port.onmessage = (event) => {
+          const { buffer, rms } = event.data;
+          if (selectedAudioSource === "mic") {
+            setLevelMeter(rms * 400);
+          }
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(buffer);
+          }
+        };
+        sourceNode.connect(workletNode);
+        workletNode.connect(audioContext.destination);
+      } else {
+        // Fallback for older iOS Safari versions
+        scriptNode = audioContext.createScriptProcessor(4096, 1, 1);
+        scriptNode.onaudioprocess = (e) => {
+          const input = e.inputBuffer.getChannelData(0);
+          const { buffer, rms } = downsampleFloat32ToInt16(input, audioContext.sampleRate, 16000);
+          if (selectedAudioSource === "mic") {
+            setLevelMeter(rms * 400);
+          }
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(buffer);
+          }
+        };
+        sourceNode.connect(scriptNode);
+        scriptNode.connect(audioContext.destination);
+      }
+    }
+
+    async function startLiveTranslation() {
+      if (isRecording) return;
+
+      const useMic = (selectedAudioSource === "mic" || selectedAudioSource === "both");
+
+      // IMPORTANT FOR iOS SAFARI: Request Mic + unlock AudioContext BEFORE opening WebSocket!
+      if (useMic) {
+        try {
+          await initMicInUserGesture();
+        } catch (err) {
+          alert(err.message);
+          stopLiveTranslation();
+          return;
+        }
+      }
+
+      // Unlock iOS SpeechSynthesis if TTS enabled
+      if (ttsToggle.checked && "speechSynthesis" in window) {
+        try {
+          const u = new SpeechSynthesisUtterance("");
+          window.speechSynthesis.speak(u);
+        } catch (e) {}
+      }
+
+      const [dgLang, sourceName] = document.getElementById("sourceLang").value.split("|");
+      const [, targetName, targetTTSLang] = document.getElementById("targetLang").value.split("|");
+      const devVal = speakerDeviceSelect.value;
+
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${protocol}//${window.location.host}/ws/translate`);
+
+      ws.onopen = async () => {
+        ws.send(JSON.stringify({
+          audio_source: selectedAudioSource,
+          device_index: devVal === "" ? null : Number(devVal),
+          dg_lang: dgLang,
+          source_lang: sourceName,
+          target_lang: targetName,
+          context: document.getElementById("contextInput").value,
+          glossary: document.getElementById("glossaryInput").value
+        }));
+
+        isRecording = true;
+        requestWakeLock();
+        toggleMicBtn.classList.replace("bg-indigo-600", "bg-rose-600");
+        toggleMicBtn.classList.replace("hover:bg-indigo-500", "hover:bg-rose-500");
+        micDot.classList.add("recording-pulse");
+        micBtnText.textContent = "Đang dịch Live... (Dừng)";
+        setStatus("Đang nghe", true);
+        interimText.textContent = "Đang lắng nghe âm thanh...";
+      };
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "status") {
+          activeDeviceInfo.textContent = data.message;
+        } else if (data.type === "level") {
+          setLevelMeter(data.level * 100);
+        } else if (data.type === "interim") {
+          const prefix = data.speaker === "mic" ? "[Mic] " : "[Loa] ";
+          interimText.textContent = prefix + data.transcript + " ...";
+          interimText.classList.remove("italic", "text-slate-400");
+          interimText.classList.add("text-slate-200");
+        } else if (data.type === "final_source") {
+          lastFinalTime = performance.now();
+          interimText.textContent = "Đang lắng nghe...";
+          interimText.classList.add("italic", "text-slate-400");
+          appendBubble(sourceFeed, data.transcript, false, data.speaker);
+        } else if (data.type === "final_translation") {
+          const latency = Math.round(performance.now() - lastFinalTime);
+          latencyIndicator.textContent = `Độ trễ: ${latency} ms`;
+          appendBubble(targetFeed, data.translation, true, data.speaker);
+          speakText(data.translation, targetTTSLang);
+        } else if (data.type === "error") {
+          alert(data.message);
+          stopLiveTranslation();
+        }
+      };
+
+      ws.onerror = () => {
+        stopLiveTranslation();
+      };
+
+      ws.onclose = () => stopLiveTranslation();
+    }
+
+    function stopLiveTranslation() {
+      isRecording = false;
+      releaseWakeLock();
+      setLevelMeter(0);
+      if (workletNode) { workletNode.disconnect(); workletNode = null; }
+      if (scriptNode) { scriptNode.disconnect(); scriptNode = null; }
+      if (audioContext) { audioContext.close().catch(() => {}); audioContext = null; }
+      if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "stop" }));
+        ws.close();
+      }
+      ws = null;
+      toggleMicBtn.classList.replace("bg-rose-600", "bg-indigo-600");
+      toggleMicBtn.classList.replace("hover:bg-rose-500", "hover:bg-indigo-500");
+      micDot.classList.remove("recording-pulse");
+      micBtnText.textContent = "Bắt đầu dịch Live";
+      setStatus("Đã dừng", false);
+    }
+
+    toggleMicBtn.addEventListener("click", () => {
+      if (!isRecording) startLiveTranslation();
+      else stopLiveTranslation();
+    });
+
+    document.getElementById("applyContextBtn").addEventListener("click", () => {
+      const ctx = document.getElementById("contextInput").value;
+      const gls = document.getElementById("glossaryInput").value;
+      localStorage.setItem("saydi_context", ctx);
+      localStorage.setItem("saydi_glossary", gls);
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: "update_context",
+          context: ctx,
+          glossary: gls
+        }));
+      }
+      const btn = document.getElementById("applyContextBtn");
+      btn.textContent = "✓ Đã lưu & cập nhật";
+      setTimeout(() => {
+        btn.textContent = "Cập nhật ngữ cảnh ngay";
+        closeContextDrawer();
+      }, 900);
+    });
+
+    document.getElementById("swapBtn").addEventListener("click", () => {
+      const s = document.getElementById("sourceLang");
+      const t = document.getElementById("targetLang");
+      if (s.value.startsWith("multi|")) return;
+      const temp = s.value;
+      s.value = t.value;
+      t.value = temp;
+      if (isRecording) {
+        stopLiveTranslation();
+        setTimeout(startLiveTranslation, 250);
+      }
+    });
+
+    function clearFeeds() {
+      sourceFeed.innerHTML = "";
+      targetFeed.innerHTML = "";
+    }
+    document.getElementById("clearBtn").addEventListener("click", clearFeeds);
+    document.getElementById("clearBtnMobile").addEventListener("click", clearFeeds);
+
+    // Mobile View Mode Toggle (Dual vs Translation-Only)
+    const sourcePane = document.getElementById("sourcePane");
+    const viewDualBtn = document.getElementById("viewDualBtn");
+    const viewTransOnlyBtn = document.getElementById("viewTransOnlyBtn");
+
+    viewDualBtn.addEventListener("click", () => {
+      sourcePane.classList.remove("hidden");
+      viewDualBtn.className = "px-2.5 py-1 rounded-md bg-slate-800 text-cyan-300 font-medium";
+      viewTransOnlyBtn.className = "px-2.5 py-1 rounded-md text-slate-400";
+    });
+    viewTransOnlyBtn.addEventListener("click", () => {
+      sourcePane.classList.add("hidden");
+      viewTransOnlyBtn.className = "px-2.5 py-1 rounded-md bg-slate-800 text-cyan-300 font-medium";
+      viewDualBtn.className = "px-2.5 py-1 rounded-md text-slate-400";
+    });
+
+    // Mobile Context Drawer
+    const contextSidebar = document.getElementById("contextSidebar");
+    const contextBackdrop = document.getElementById("contextBackdrop");
+    function openContextDrawer() {
+      contextSidebar.classList.remove("translate-x-full");
+      contextBackdrop.classList.remove("hidden");
+    }
+    function closeContextDrawer() {
+      contextSidebar.classList.add("translate-x-full");
+      contextBackdrop.classList.add("hidden");
+    }
+    document.getElementById("openContextDrawerBtn").addEventListener("click", openContextDrawer);
+    document.getElementById("closeContextDrawerBtn").addEventListener("click", closeContextDrawer);
+    contextBackdrop.addEventListener("click", closeContextDrawer);
+
+    // Settings Modal
+    const settingsModal = document.getElementById("settingsModal");
+    function openSettings() {
+      loadConfigStatus();
+      settingsModal.classList.remove("hidden");
+      settingsModal.classList.add("flex");
+    }
+    function closeSettings() {
+      settingsModal.classList.add("hidden");
+      settingsModal.classList.remove("flex");
+    }
+
+    document.getElementById("openSettingsBtn").addEventListener("click", openSettings);
+    document.getElementById("openSettingsBtnMobile").addEventListener("click", openSettings);
+    document.getElementById("closeSettingsBtn").addEventListener("click", closeSettings);
+    document.getElementById("cancelSettingsBtn").addEventListener("click", closeSettings);
+
+    document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
+      const dg = document.getElementById("dgKeyInput").value.trim();
+      const gm = document.getElementById("geminiKeyInput").value.trim();
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deepgram_api_key: dg || null,
+          gemini_api_key: gm || null
+        })
+      });
+      document.getElementById("dgKeyInput").value = "";
+      document.getElementById("geminiKeyInput").value = "";
+      await loadConfigStatus();
+      closeSettings();
+    });
+
+    // Boot
+    (async () => {
+      await loadAudioDevices();
+      const ready = await loadConfigStatus();
+      // Only auto-start on desktop system-audio mode (iOS requires user tap for mic)
+      if (ready && autoStartToggle.checked && selectedAudioSource === "system") {
+        startLiveTranslation();
+      }
+    })();
+  </script>
+</body>
+</html>
