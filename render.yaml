@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: saydi-live-translator
+    name: kaka-live-translator
     runtime: python
     plan: free
     buildCommand: pip install -r saydi-clone/requirements-cloud.txt

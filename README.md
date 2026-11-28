@@ -1,4 +1,4 @@
-# Saydi AI Clone — Live Meeting Translator
+# Kaka Live — AI Meeting Translator
 
 Ứng dụng web dịch trực tiếp cuộc họp thời gian thực sử dụng **FastAPI WebSocket** + **Deepgram Nova-2** + **Gemini 2.5 Flash**.
 

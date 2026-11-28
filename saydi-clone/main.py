@@ -38,7 +38,7 @@ load_dotenv(ENV_PATH)
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-app = FastAPI(title="Saydi Live Translator Clone")
+app = FastAPI(title="Kaka Live Translator")
 gemini_client: Optional[genai.Client] = None
 
 
@@ -305,7 +305,7 @@ class VADSegmenter:
 
 
 def build_system_prompt(source_lang: str, target_lang: str, context: str, glossary: str) -> str:
-    return f"""Bạn là phiên dịch viên cabin thời gian thực chuyên nghiệp (kiến trúc Saydi AI).
+    return f"""Bạn là phiên dịch viên cabin thời gian thực chuyên nghiệp.
 Nhiệm vụ: Dịch câu nói từ ngôn ngữ gốc ({source_lang}) sang ngôn ngữ đích ({target_lang}).
 
 QUY TẮC BẮT BUỘC:
