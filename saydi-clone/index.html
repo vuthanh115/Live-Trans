@@ -221,19 +221,19 @@
 
       <div class="space-y-1.5">
         <label class="text-xs font-medium text-slate-300 flex justify-between">
-          <span>Deepgram API Key</span>
-          <span id="dgKeyBadge" class="text-[11px] text-slate-500"></span>
+          <span>Gemini API Key (Bắt buộc — nghe & dịch)</span>
+          <span id="geminiKeyBadge" class="text-[11px] text-slate-500"></span>
         </label>
-        <input id="dgKeyInput" type="password" placeholder="Nhập Deepgram API Key mới..."
+        <input id="geminiKeyInput" type="password" placeholder="Nhập Gemini API Key..."
           class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm md:text-xs text-slate-100 focus:outline-none focus:border-cyan-500" />
       </div>
 
       <div class="space-y-1.5">
         <label class="text-xs font-medium text-slate-300 flex justify-between">
-          <span>Gemini API Key</span>
-          <span id="geminiKeyBadge" class="text-[11px] text-slate-500"></span>
+          <span>Deepgram API Key (Tùy chọn — bỏ trống vẫn chạy)</span>
+          <span id="dgKeyBadge" class="text-[11px] text-slate-500"></span>
         </label>
-        <input id="geminiKeyInput" type="password" placeholder="Nhập Gemini API Key mới..."
+        <input id="dgKeyInput" type="password" placeholder="Không bắt buộc (bỏ trống để dùng Gemini Audio)..."
           class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm md:text-xs text-slate-100 focus:outline-none focus:border-cyan-500" />
       </div>
 
@@ -459,14 +459,14 @@
       try {
         const res = await fetch("/api/config");
         const cfg = await res.json();
-        const ready = cfg.deepgram_configured && cfg.gemini_configured;
+        const ready = cfg.gemini_configured;
         const keyStatusText = document.getElementById("keyStatusText");
-        keyStatusText.textContent = ready ? "API Key ✓" : "Chưa có Key";
+        keyStatusText.textContent = ready ? (cfg.deepgram_configured ? "API Key ✓" : "Gemini Audio ✓") : "Chưa có Key";
         keyStatusText.className = ready ? "text-emerald-400" : "text-amber-400";
 
         document.getElementById("dgKeyBadge").textContent = cfg.deepgram_configured
           ? `Đã lưu (${cfg.deepgram_masked})`
-          : "Chưa cấu hình";
+          : "Tùy chọn (đang dùng Gemini Audio)";
         document.getElementById("geminiKeyBadge").textContent = cfg.gemini_configured
           ? `Đã lưu (${cfg.gemini_masked})`
           : "Chưa cấu hình";

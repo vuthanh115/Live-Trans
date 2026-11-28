@@ -1,6 +1,10 @@
 import os
+import io
 import json
+import math
 import time
+import wave
+import array
 import asyncio
 from pathlib import Path
 from collections import deque
@@ -64,6 +68,29 @@ class ConfigUpdate(BaseModel):
     gemini_api_key: Optional[str] = None
 
 
+def pcm16_rms(pcm_bytes: bytes) -> float:
+    """Fast pure-Python RMS energy [0.0..1.0] for 16-bit little-endian PCM."""
+    usable = (len(pcm_bytes) // 2) * 2
+    if usable == 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    if not samples:
+        return 0.0
+    sum_sq = sum(s * s for s in samples)
+    return math.sqrt(sum_sq / len(samples)) / 32768.0
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
 def list_loopback_devices() -> list[dict]:
     if not HAS_WASAPI:
         return []
@@ -97,6 +124,9 @@ def resample_to_16k_mono_pcm(
     target_rate: int = 16000
 ) -> tuple[bytes, float]:
     """Convert interleaved int16 PCM from system speaker to 16kHz mono int16 PCM + RMS level."""
+    if np is None:
+        return raw_bytes, min(1.0, pcm16_rms(raw_bytes) * 4.0)
+
     samples = np.frombuffer(raw_bytes, dtype=np.int16)
     if samples.size == 0:
         return b"", 0.0
@@ -107,7 +137,6 @@ def resample_to_16k_mono_pcm(
     else:
         mono = samples.astype(np.float32)
 
-    # Normalized RMS level [0.0, 1.0] for UI audio meter
     rms = float(np.sqrt(np.mean((mono / 32768.0) ** 2))) if mono.size > 0 else 0.0
     level = min(1.0, rms * 4.0)
 
@@ -213,6 +242,68 @@ class SystemAudioCapturer:
             self._pa = None
 
 
+class VADSegmenter:
+    """Segments continuous 16kHz mono int16 PCM into spoken utterances for Gemini Native Audio."""
+
+    def __init__(
+        self,
+        speech_threshold: float = 0.012,
+        silence_sec: float = 0.70,
+        min_speech_sec: float = 0.45,
+        max_utterance_sec: float = 7.5,
+    ):
+        self.speech_threshold = speech_threshold
+        self.silence_sec = silence_sec
+        self.min_speech_bytes = int(min_speech_sec * 32000)
+        self.max_utterance_bytes = int(max_utterance_sec * 32000)
+        self.pre_roll: deque[bytes] = deque(maxlen=4)
+        self.buffer = bytearray()
+        self.in_speech = False
+        self.last_voice_time = 0.0
+
+    def feed(self, pcm_bytes: bytes) -> tuple[Optional[bytes], bool]:
+        """Returns (completed_utterance_pcm_or_None, speech_just_started)."""
+        now = time.monotonic()
+        rms = pcm16_rms(pcm_bytes)
+        is_voice = rms >= self.speech_threshold
+        just_started = False
+
+        if is_voice:
+            if not self.in_speech:
+                self.in_speech = True
+                just_started = True
+                for chunk in self.pre_roll:
+                    self.buffer.extend(chunk)
+                self.pre_roll.clear()
+            self.buffer.extend(pcm_bytes)
+            self.last_voice_time = now
+            if len(self.buffer) >= self.max_utterance_bytes:
+                return self._flush(), just_started
+        else:
+            if self.in_speech:
+                self.buffer.extend(pcm_bytes)
+                if (now - self.last_voice_time) >= self.silence_sec:
+                    return self._flush(), False
+            else:
+                self.pre_roll.append(pcm_bytes)
+
+        return None, just_started
+
+    def check_timeout(self) -> Optional[bytes]:
+        """Flush pending speech if no new audio packets arrived for silence_sec."""
+        if self.in_speech and (time.monotonic() - self.last_voice_time) >= self.silence_sec:
+            return self._flush()
+        return None
+
+    def _flush(self) -> Optional[bytes]:
+        data = bytes(self.buffer)
+        self.buffer.clear()
+        self.in_speech = False
+        if len(data) >= self.min_speech_bytes:
+            return data
+        return None
+
+
 def build_system_prompt(source_lang: str, target_lang: str, context: str, glossary: str) -> str:
     return f"""Bạn là phiên dịch viên cabin thời gian thực chuyên nghiệp (kiến trúc Saydi AI).
 Nhiệm vụ: Dịch câu nói từ ngôn ngữ gốc ({source_lang}) sang ngôn ngữ đích ({target_lang}).
@@ -268,6 +359,63 @@ Câu cần dịch ngay bây giờ:
         return f"[Lỗi dịch Gemini: {str(e)}]"
 
 
+async def transcribe_and_translate_audio_with_gemini(
+    pcm_bytes: bytes,
+    source_lang: str,
+    target_lang: str,
+    context: str,
+    glossary: str,
+    history: deque,
+) -> tuple[str, str]:
+    """Single-shot native audio STT + context-aware translation using only GEMINI_API_KEY."""
+    if not gemini_client or not is_key_configured(GEMINI_API_KEY, "your_gemini"):
+        return "", "[Lỗi: Chưa cấu hình GEMINI_API_KEY]"
+
+    wav_bytes = pcm16_to_wav_bytes(pcm_bytes, 16000)
+    history_str = "\n".join(history) if history else "(Bắt đầu cuộc hội thoại)"
+
+    prompt = f"""Bạn là phiên dịch viên cabin trực tiếp chuyên nghiệp.
+Hãy nghe đoạn âm thanh đính kèm (ngôn ngữ gốc dự kiến: {source_lang}), sau đó chép lại chính xác lời nói gốc và dịch mượt mà sang {target_lang}.
+
+NGỮ CẢNH CUỘC HỌP:
+{context if context.strip() else "Hội thoại giao tiếp / công việc thông thường."}
+
+TỪ ĐIỂN THUẬT NGỮ BẮT BUỘC:
+{glossary if glossary.strip() else "Không có thuật ngữ riêng."}
+
+LỊCH SỬ HỘI THOẠI GẦN NHẤT:
+{history_str}
+
+QUY TẮC:
+- Trả về DUY NHẤT JSON hợp lệ có đúng 2 trường: {{"transcript": "...", "translation": "..."}}
+- Nếu đoạn âm thanh chỉ có tiếng ồn, im lặng, nhạc nền hoặc không có lời nói rõ ràng, trả về: {{"transcript": "", "translation": ""}}
+- Không thêm giải thích hay chú thích ngoài JSON."""
+
+    try:
+        audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+        response = await gemini_client.aio.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[audio_part, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+                max_output_tokens=512,
+            ),
+        )
+        raw = (response.text or "").strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`").replace("json\n", "", 1).strip()
+        parsed = json.loads(raw)
+        transcript = str(parsed.get("transcript", "")).strip()
+        translation = str(parsed.get("translation", "")).strip()
+        if transcript:
+            history.append(f"- Gốc: {transcript} -> Dịch: {translation}")
+        return transcript, translation
+    except Exception as e:
+        print("Gemini audio error:", e)
+        return "", ""
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "wasapi_supported": HAS_WASAPI}
@@ -298,11 +446,14 @@ async def get_audio_devices():
 
 @app.get("/api/config")
 async def get_config():
+    dg_ok = is_key_configured(DEEPGRAM_API_KEY, "your_deepgram")
+    gm_ok = is_key_configured(GEMINI_API_KEY, "your_gemini")
     return {
-        "deepgram_configured": is_key_configured(DEEPGRAM_API_KEY, "your_deepgram"),
-        "deepgram_masked": mask_key(DEEPGRAM_API_KEY) if is_key_configured(DEEPGRAM_API_KEY, "your_deepgram") else "",
-        "gemini_configured": is_key_configured(GEMINI_API_KEY, "your_gemini"),
-        "gemini_masked": mask_key(GEMINI_API_KEY) if is_key_configured(GEMINI_API_KEY, "your_gemini") else "",
+        "deepgram_configured": dg_ok,
+        "deepgram_masked": mask_key(DEEPGRAM_API_KEY) if dg_ok else "",
+        "gemini_configured": gm_ok,
+        "gemini_masked": mask_key(GEMINI_API_KEY) if gm_ok else "",
+        "stt_engine": "deepgram" if dg_ok else "gemini_audio",
     }
 
 
@@ -336,10 +487,13 @@ async def websocket_translate(client_ws: WebSocket):
         await client_ws.close()
         return
 
-    if not is_key_configured(DEEPGRAM_API_KEY, "your_deepgram"):
+    use_deepgram = is_key_configured(DEEPGRAM_API_KEY, "your_deepgram")
+    has_gemini = is_key_configured(GEMINI_API_KEY, "your_gemini")
+
+    if not has_gemini:
         await client_ws.send_json({
             "type": "error",
-            "message": "Chưa cấu hình DEEPGRAM_API_KEY. Hãy bấm nút 'Cài đặt API Key' ở góc phải trên để nhập key."
+            "message": "Chưa cấu hình GEMINI_API_KEY. Hãy bấm nút '⚙️ API Key' để nhập Gemini API Key (miễn phí tại aistudio.google.com)."
         })
         await client_ws.close()
         return
@@ -363,81 +517,6 @@ async def websocket_translate(client_ws: WebSocket):
             except Exception:
                 pass
 
-    dg_params = {
-        "model": "nova-2",
-        "language": dg_lang,
-        "encoding": "linear16",
-        "sample_rate": 16000,
-        "channels": 1,
-        "punctuate": "true",
-        "interim_results": "true",
-        "endpointing": 350,
-        "vad_events": "true",
-    }
-    dg_url = f"wss://api.deepgram.com/v1/listen?{urlencode(dg_params)}"
-    dg_headers = {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
-
-    async def receive_deepgram_loop(dg_ws, speaker_tag: str):
-        try:
-            async for msg in dg_ws:
-                if stop_event.is_set():
-                    break
-                res = json.loads(msg)
-                if res.get("type") != "Results":
-                    continue
-
-                alternatives = res.get("channel", {}).get("alternatives", [])
-                if not alternatives:
-                    continue
-
-                transcript = alternatives[0].get("transcript", "").strip()
-                is_final = res.get("is_final", False)
-
-                if not transcript:
-                    continue
-
-                if not is_final:
-                    await safe_send_json({
-                        "type": "interim",
-                        "speaker": speaker_tag,
-                        "transcript": transcript,
-                    })
-                else:
-                    await safe_send_json({
-                        "type": "final_source",
-                        "speaker": speaker_tag,
-                        "transcript": transcript,
-                    })
-
-                    translated = await translate_with_gemini(
-                        text=transcript,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        context=context_info,
-                        glossary=glossary_info,
-                        history=conversation_history,
-                    )
-
-                    await safe_send_json({
-                        "type": "final_translation",
-                        "speaker": speaker_tag,
-                        "transcript": transcript,
-                        "translation": translated,
-                    })
-        except Exception as e:
-            if not stop_event.is_set():
-                print(f"Deepgram receive error ({speaker_tag}):", e)
-
-    async def keepalive_loop(dg_ws):
-        try:
-            while not stop_event.is_set():
-                await asyncio.sleep(7)
-                if stop_event.is_set():
-                    break
-                await dg_ws.send(json.dumps({"type": "KeepAlive"}))
-        except Exception:
-            pass
-
     capturer: Optional[SystemAudioCapturer] = None
     dg_system_ws = None
     dg_mic_ws = None
@@ -449,73 +528,260 @@ async def websocket_translate(client_ws: WebSocket):
         if use_system:
             capturer = SystemAudioCapturer(asyncio.get_running_loop(), device_index=device_index)
             device_name = capturer.start()
-            dg_system_ws = await websockets.connect(dg_url, additional_headers=dg_headers)
+            engine_label = "Deepgram + Gemini" if use_deepgram else "Gemini Audio"
             await safe_send_json({
                 "type": "status",
-                "message": f"Đang nghe loa: {device_name}",
+                "message": f"Loa: {device_name.replace(' [Loopback]', '')} ({engine_label})",
                 "device_name": device_name,
             })
+        else:
+            engine_label = "Deepgram + Gemini" if use_deepgram else "Gemini Audio (không cần Deepgram)"
+            await safe_send_json({
+                "type": "status",
+                "message": f"Micro ({engine_label})",
+            })
 
-        if use_mic:
-            dg_mic_ws = await websockets.connect(dg_url, additional_headers=dg_headers)
+        # ==================== ENGINE A: DEEPGRAM STREAMING + GEMINI ====================
+        if use_deepgram:
+            dg_params = {
+                "model": "nova-2",
+                "language": dg_lang,
+                "encoding": "linear16",
+                "sample_rate": 16000,
+                "channels": 1,
+                "punctuate": "true",
+                "interim_results": "true",
+                "endpointing": 350,
+                "vad_events": "true",
+            }
+            dg_url = f"wss://api.deepgram.com/v1/listen?{urlencode(dg_params)}"
+            dg_headers = {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
 
-        async def client_message_loop():
-            nonlocal context_info, glossary_info
-            try:
-                while not stop_event.is_set():
-                    message = await client_ws.receive()
-                    if message.get("type") == "websocket.disconnect":
-                        break
-                    if "bytes" in message and message["bytes"] and dg_mic_ws is not None:
-                        await dg_mic_ws.send(message["bytes"])
-                    elif "text" in message and message["text"]:
-                        data = json.loads(message["text"])
-                        if data.get("type") == "update_context":
-                            context_info = data.get("context", context_info)
-                            glossary_info = data.get("glossary", glossary_info)
-                        elif data.get("type") == "stop":
+            if use_system:
+                dg_system_ws = await websockets.connect(dg_url, additional_headers=dg_headers)
+            if use_mic:
+                dg_mic_ws = await websockets.connect(dg_url, additional_headers=dg_headers)
+
+            async def receive_deepgram_loop(dg_ws, speaker_tag: str):
+                try:
+                    async for msg in dg_ws:
+                        if stop_event.is_set():
                             break
-            except WebSocketDisconnect:
-                pass
-            except Exception as e:
-                print("Client WS receive error:", e)
-            finally:
-                stop_event.set()
+                        res = json.loads(msg)
+                        if res.get("type") != "Results":
+                            continue
+                        alternatives = res.get("channel", {}).get("alternatives", [])
+                        if not alternatives:
+                            continue
+                        transcript = alternatives[0].get("transcript", "").strip()
+                        is_final = res.get("is_final", False)
+                        if not transcript:
+                            continue
 
-        async def forward_system_audio_loop():
-            last_level_sent = 0.0
-            try:
-                while not stop_event.is_set():
-                    try:
-                        pcm16, level = await asyncio.wait_for(capturer.queue.get(), timeout=0.2)
-                    except asyncio.TimeoutError:
+                        if not is_final:
+                            await safe_send_json({"type": "interim", "speaker": speaker_tag, "transcript": transcript})
+                        else:
+                            await safe_send_json({"type": "final_source", "speaker": speaker_tag, "transcript": transcript})
+                            translated = await translate_with_gemini(
+                                text=transcript,
+                                source_lang=source_lang,
+                                target_lang=target_lang,
+                                context=context_info,
+                                glossary=glossary_info,
+                                history=conversation_history,
+                            )
+                            await safe_send_json({
+                                "type": "final_translation",
+                                "speaker": speaker_tag,
+                                "transcript": transcript,
+                                "translation": translated,
+                            })
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print(f"Deepgram receive error ({speaker_tag}):", e)
+
+            async def keepalive_loop(dg_ws):
+                try:
+                    while not stop_event.is_set():
+                        await asyncio.sleep(7)
+                        if stop_event.is_set():
+                            break
+                        await dg_ws.send(json.dumps({"type": "KeepAlive"}))
+                except Exception:
+                    pass
+
+            async def client_message_loop_dg():
+                nonlocal context_info, glossary_info
+                try:
+                    while not stop_event.is_set():
+                        message = await client_ws.receive()
+                        if message.get("type") == "websocket.disconnect":
+                            break
+                        if "bytes" in message and message["bytes"] and dg_mic_ws is not None:
+                            await dg_mic_ws.send(message["bytes"])
+                        elif "text" in message and message["text"]:
+                            data = json.loads(message["text"])
+                            if data.get("type") == "update_context":
+                                context_info = data.get("context", context_info)
+                                glossary_info = data.get("glossary", glossary_info)
+                            elif data.get("type") == "stop":
+                                break
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    stop_event.set()
+
+            async def forward_system_audio_dg():
+                last_level_sent = 0.0
+                try:
+                    while not stop_event.is_set():
+                        try:
+                            pcm16, level = await asyncio.wait_for(capturer.queue.get(), timeout=0.2)
+                        except asyncio.TimeoutError:
+                            now = time.monotonic()
+                            if now - last_level_sent > 0.25:
+                                last_level_sent = now
+                                await safe_send_json({"type": "level", "source": "system", "level": 0.0})
+                            continue
+
+                        if dg_system_ws is not None:
+                            await dg_system_ws.send(pcm16)
+
                         now = time.monotonic()
-                        if now - last_level_sent > 0.25:
+                        if now - last_level_sent > 0.12:
                             last_level_sent = now
-                            await safe_send_json({"type": "level", "source": "system", "level": 0.0})
-                        continue
+                            await safe_send_json({"type": "level", "source": "system", "level": round(level, 3)})
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print("System audio forward error:", e)
 
-                    if dg_system_ws is not None:
-                        await dg_system_ws.send(pcm16)
+            tasks = [asyncio.create_task(client_message_loop_dg())]
+            if dg_system_ws is not None:
+                tasks.append(asyncio.create_task(forward_system_audio_dg()))
+                tasks.append(asyncio.create_task(receive_deepgram_loop(dg_system_ws, "system")))
+                tasks.append(asyncio.create_task(keepalive_loop(dg_system_ws)))
+            if dg_mic_ws is not None:
+                tasks.append(asyncio.create_task(receive_deepgram_loop(dg_mic_ws, "mic")))
+                tasks.append(asyncio.create_task(keepalive_loop(dg_mic_ws)))
 
-                    now = time.monotonic()
-                    if now - last_level_sent > 0.12:
-                        last_level_sent = now
-                        await safe_send_json({"type": "level", "source": "system", "level": round(level, 3)})
-            except Exception as e:
-                if not stop_event.is_set():
-                    print("System audio forward error:", e)
+        # ==================== ENGINE B: GEMINI NATIVE AUDIO (NO DEEPGRAM NEEDED!) ====================
+        else:
+            utterance_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(maxsize=20)
+            sys_vad = VADSegmenter()
+            mic_vad = VADSegmenter()
 
-        tasks = [asyncio.create_task(client_message_loop())]
+            async def process_gemini_utterances():
+                try:
+                    while not stop_event.is_set():
+                        speaker_tag, pcm_utterance = await utterance_queue.get()
+                        if stop_event.is_set():
+                            break
+                        await safe_send_json({
+                            "type": "interim",
+                            "speaker": speaker_tag,
+                            "transcript": "Gemini đang nghe & dịch...",
+                        })
+                        transcript, translation = await transcribe_and_translate_audio_with_gemini(
+                            pcm_bytes=pcm_utterance,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            context=context_info,
+                            glossary=glossary_info,
+                            history=conversation_history,
+                        )
+                        if transcript:
+                            await safe_send_json({
+                                "type": "final_source",
+                                "speaker": speaker_tag,
+                                "transcript": transcript,
+                            })
+                            await safe_send_json({
+                                "type": "final_translation",
+                                "speaker": speaker_tag,
+                                "transcript": transcript,
+                                "translation": translation,
+                            })
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print("Gemini utterance worker error:", e)
 
-        if dg_system_ws is not None:
-            tasks.append(asyncio.create_task(forward_system_audio_loop()))
-            tasks.append(asyncio.create_task(receive_deepgram_loop(dg_system_ws, "system")))
-            tasks.append(asyncio.create_task(keepalive_loop(dg_system_ws)))
+            async def enqueue_utterance(speaker_tag: str, pcm_data: bytes):
+                if utterance_queue.full():
+                    try:
+                        utterance_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                await utterance_queue.put((speaker_tag, pcm_data))
 
-        if dg_mic_ws is not None:
-            tasks.append(asyncio.create_task(receive_deepgram_loop(dg_mic_ws, "mic")))
-            tasks.append(asyncio.create_task(keepalive_loop(dg_mic_ws)))
+            async def client_message_loop_gemini():
+                nonlocal context_info, glossary_info
+                try:
+                    while not stop_event.is_set():
+                        try:
+                            message = await asyncio.wait_for(client_ws.receive(), timeout=0.35)
+                        except asyncio.TimeoutError:
+                            if use_mic:
+                                timed_out = mic_vad.check_timeout()
+                                if timed_out:
+                                    await enqueue_utterance("mic", timed_out)
+                            continue
+
+                        if message.get("type") == "websocket.disconnect":
+                            break
+                        if "bytes" in message and message["bytes"] and use_mic:
+                            utt, started = mic_vad.feed(message["bytes"])
+                            if started:
+                                await safe_send_json({"type": "interim", "speaker": "mic", "transcript": "Đang nghe..."})
+                            if utt:
+                                await enqueue_utterance("mic", utt)
+                        elif "text" in message and message["text"]:
+                            data = json.loads(message["text"])
+                            if data.get("type") == "update_context":
+                                context_info = data.get("context", context_info)
+                                glossary_info = data.get("glossary", glossary_info)
+                            elif data.get("type") == "stop":
+                                break
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    stop_event.set()
+
+            async def forward_system_audio_gemini():
+                last_level_sent = 0.0
+                try:
+                    while not stop_event.is_set():
+                        try:
+                            pcm16, level = await asyncio.wait_for(capturer.queue.get(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            now = time.monotonic()
+                            if now - last_level_sent > 0.25:
+                                last_level_sent = now
+                                await safe_send_json({"type": "level", "source": "system", "level": 0.0})
+                            timed_out = sys_vad.check_timeout()
+                            if timed_out:
+                                await enqueue_utterance("system", timed_out)
+                            continue
+
+                        utt, started = sys_vad.feed(pcm16)
+                        if started:
+                            await safe_send_json({"type": "interim", "speaker": "system", "transcript": "Đang nghe cuộc họp..."})
+                        if utt:
+                            await enqueue_utterance("system", utt)
+
+                        now = time.monotonic()
+                        if now - last_level_sent > 0.12:
+                            last_level_sent = now
+                            await safe_send_json({"type": "level", "source": "system", "level": round(level, 3)})
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print("System audio Gemini error:", e)
+
+            tasks = [
+                asyncio.create_task(client_message_loop_gemini()),
+                asyncio.create_task(process_gemini_utterances()),
+            ]
+            if use_system and capturer is not None:
+                tasks.append(asyncio.create_task(forward_system_audio_gemini()))
 
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         stop_event.set()
