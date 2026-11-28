@@ -37,18 +37,40 @@ load_dotenv(ENV_PATH)
 
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODELS = list(dict.fromkeys([
+    GEMINI_MODEL,
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+]))
 
 app = FastAPI(title="Kaka Live Translator")
 gemini_client: Optional[genai.Client] = None
 
 
+async def generate_with_fallback(contents, config):
+    last_err = None
+    for model_name in GEMINI_FALLBACK_MODELS:
+        try:
+            return await gemini_client.aio.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if any(code in err_str for code in ("503", "404", "429", "UNAVAILABLE", "NOT_FOUND")):
+                continue
+            raise
+    raise last_err
+
+
 def init_gemini_client():
     global gemini_client
     if GEMINI_API_KEY and "your_gemini" not in GEMINI_API_KEY:
-        if GEMINI_API_KEY.startswith("AQ."):
-            gemini_client = genai.Client(vertexai=True, api_key=GEMINI_API_KEY)
-        else:
-            gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        gemini_client = genai.Client(api_key=GEMINI_API_KEY)
     else:
         gemini_client = None
 
@@ -346,19 +368,12 @@ Câu cần dịch ngay bây giờ:
 {text}"""
 
     try:
-        thinking_kwargs = (
-            {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
-            if hasattr(types, "ThinkingConfig")
-            else {}
-        )
-        response = await gemini_client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+        response = await generate_with_fallback(
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=build_system_prompt(source_lang, target_lang, context, glossary),
                 temperature=0.2,
                 max_output_tokens=1024,
-                **thinking_kwargs,
             ),
         )
         translated = response.text.strip()
@@ -401,26 +416,23 @@ QUY TẮC:
 - Không thêm giải thích hay chú thích ngoài JSON."""
 
     try:
-        thinking_kwargs = (
-            {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
-            if hasattr(types, "ThinkingConfig")
-            else {}
-        )
         audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-        response = await gemini_client.aio.models.generate_content(
-            model="gemini-2.5-flash",
+        response = await generate_with_fallback(
             contents=[audio_part, prompt],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=0.1,
                 max_output_tokens=1024,
-                **thinking_kwargs,
             ),
         )
         raw = (response.text or "").strip()
         if raw.startswith("```"):
             raw = raw.strip("`").replace("json\n", "", 1).strip()
         parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            parsed = parsed[0] if parsed and isinstance(parsed[0], dict) else {}
+        if not isinstance(parsed, dict):
+            parsed = {}
         transcript = str(parsed.get("transcript", "")).strip()
         translation = str(parsed.get("translation", "")).strip()
         if transcript:
