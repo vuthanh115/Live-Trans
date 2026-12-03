@@ -5,6 +5,7 @@ import math
 import time
 import wave
 import array
+import base64
 import asyncio
 from pathlib import Path
 from collections import deque
@@ -44,9 +45,18 @@ GEMINI_FALLBACK_MODELS = list(dict.fromkeys([
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 ]))
+LIVE_TRANSLATE_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_LIVE_MODELS",
+        "gemini-4-live-translate,gemini-3.5-live-translate-preview",
+    ).split(",")
+    if m.strip()
+]
 
 app = FastAPI(title="Kaka Live Translator")
 gemini_client: Optional[genai.Client] = None
+gemini_live_client: Optional[genai.Client] = None
 
 
 async def generate_with_fallback(contents, config):
@@ -68,11 +78,16 @@ async def generate_with_fallback(contents, config):
 
 
 def init_gemini_client():
-    global gemini_client
+    global gemini_client, gemini_live_client
     if GEMINI_API_KEY and "your_gemini" not in GEMINI_API_KEY:
         gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        gemini_live_client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options={"api_version": "v1beta"},
+        )
     else:
         gemini_client = None
+        gemini_live_client = None
 
 
 init_gemini_client()
@@ -443,6 +458,48 @@ QUY TẮC:
         return "", f"[Lỗi Gemini Audio: {str(e)}]"
 
 
+def build_live_translate_instruction(target_lang: str, context: str, glossary: str) -> str:
+    parts = [f"Translate live meeting speech naturally and accurately into {target_lang}."]
+    if context.strip():
+        parts.append(f"Meeting context: {context.strip()}")
+    if glossary.strip():
+        parts.append(f"Use this custom terminology glossary strictly:\n{glossary.strip()}")
+    return "\n\n".join(parts)
+
+
+async def open_live_translate_session(target_lang_code: str, target_lang: str, context: str, glossary: str):
+    """Try configured Gemini Live Translate models in order and return (cm, session, model_name)."""
+    if gemini_live_client is None:
+        raise RuntimeError("Chưa khởi tạo Gemini Live Client.")
+
+    instruction = build_live_translate_instruction(target_lang, context, glossary)
+    live_config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=instruction,
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        translation_config=types.TranslationConfig(
+            target_language_code=target_lang_code,
+            echo_target_language=False,
+        ),
+    )
+
+    last_err = None
+    for model_name in LIVE_TRANSLATE_MODELS:
+        cm = gemini_live_client.aio.live.connect(model=model_name, config=live_config)
+        try:
+            session = await cm.__aenter__()
+            return cm, session, model_name
+        except Exception as e:
+            last_err = e
+            print(f"Live Translate model '{model_name}' unavailable: {e}")
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+    raise RuntimeError(f"Không thể kết nối Gemini Live Translate ({last_err})")
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "wasapi_supported": HAS_WASAPI}
@@ -485,7 +542,8 @@ async def get_config():
         "deepgram_masked": mask_key(DEEPGRAM_API_KEY) if dg_ok else "",
         "gemini_configured": gm_ok,
         "gemini_masked": mask_key(GEMINI_API_KEY) if gm_ok else "",
-        "stt_engine": "deepgram" if dg_ok else "gemini_audio",
+        "stt_engine": "deepgram" if dg_ok else "gemini_live",
+        "live_models": LIVE_TRANSLATE_MODELS,
     }
 
 
@@ -538,10 +596,13 @@ async def websocket_translate(client_ws: WebSocket):
     audio_source = config.get("audio_source", "system")  # "system" | "mic" | "both"
     device_index = config.get("device_index", None)
     dg_lang = config.get("dg_lang", "vi")
+    target_lang_code = config.get("target_lang_code", "vi")
     source_lang = config.get("source_lang", "Tiếng Việt")
     target_lang = config.get("target_lang", "Tiếng Anh")
     context_info = config.get("context", "")
     glossary_info = config.get("glossary", "")
+    play_gemini_audio = bool(config.get("play_gemini_audio", False))
+    prefer_live = bool(config.get("prefer_live", True))
 
     conversation_history = deque(maxlen=6)
     stop_event = asyncio.Event()
@@ -557,6 +618,7 @@ async def websocket_translate(client_ws: WebSocket):
     capturer: Optional[SystemAudioCapturer] = None
     dg_system_ws = None
     dg_mic_ws = None
+    live_cms = []
 
     try:
         use_system = audio_source in ("system", "both")
@@ -565,21 +627,164 @@ async def websocket_translate(client_ws: WebSocket):
         if use_system:
             capturer = SystemAudioCapturer(asyncio.get_running_loop(), device_index=device_index)
             device_name = capturer.start()
-            engine_label = "Deepgram + Gemini" if use_deepgram else "Gemini Audio"
-            await safe_send_json({
-                "type": "status",
-                "message": f"Loa: {device_name.replace(' [Loopback]', '')} ({engine_label})",
-                "device_name": device_name,
-            })
         else:
-            engine_label = "Deepgram + Gemini" if use_deepgram else "Gemini Audio (không cần Deepgram)"
+            device_name = ""
+
+        # ==================== ENGINE 0: GEMINI LIVE TRANSLATE (REAL-TIME STREAMING) ====================
+        live_active = False
+        sys_live_session = None
+        mic_live_session = None
+        active_live_model = ""
+
+        if not use_deepgram and prefer_live:
+            try:
+                if use_system:
+                    cm, sys_live_session, active_live_model = await open_live_translate_session(
+                        target_lang_code, target_lang, context_info, glossary_info
+                    )
+                    live_cms.append(cm)
+                if use_mic:
+                    cm, mic_live_session, active_live_model = await open_live_translate_session(
+                        target_lang_code, target_lang, context_info, glossary_info
+                    )
+                    live_cms.append(cm)
+                live_active = True
+            except Exception as live_err:
+                print("Falling back to Gemini Flash Lite VAD:", live_err)
+                for cm in live_cms:
+                    try:
+                        await cm.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                live_cms.clear()
+                sys_live_session = None
+                mic_live_session = None
+
+        if live_active:
+            short_model = active_live_model.replace("-preview", "")
+            prefix = f"Loa: {device_name.replace(' [Loopback]', '')}" if use_system else "Micro"
             await safe_send_json({
                 "type": "status",
-                "message": f"Micro ({engine_label})",
+                "message": f"{prefix} • {short_model}",
+                "engine": "gemini_live",
+                "model": active_live_model,
             })
 
+            async def receive_live_loop(session, speaker_tag: str):
+                try:
+                    while not stop_event.is_set():
+                        async for response in session.receive():
+                            if stop_event.is_set():
+                                break
+                            sc = getattr(response, "server_content", None)
+                            if not sc:
+                                continue
+
+                            in_tx = getattr(sc, "input_transcription", None)
+                            if in_tx and getattr(in_tx, "text", None):
+                                await safe_send_json({
+                                    "type": "live_source_delta",
+                                    "speaker": speaker_tag,
+                                    "delta": in_tx.text,
+                                })
+
+                            out_tx = getattr(sc, "output_transcription", None)
+                            if out_tx and getattr(out_tx, "text", None):
+                                await safe_send_json({
+                                    "type": "live_translation_delta",
+                                    "speaker": speaker_tag,
+                                    "delta": out_tx.text,
+                                })
+
+                            model_turn = getattr(sc, "model_turn", None)
+                            if model_turn and getattr(model_turn, "parts", None) and play_gemini_audio:
+                                for part in model_turn.parts:
+                                    inline = getattr(part, "inline_data", None)
+                                    if inline and getattr(inline, "data", None):
+                                        raw_audio = inline.data
+                                        b64_audio = raw_audio if isinstance(raw_audio, str) else base64.b64encode(raw_audio).decode("ascii")
+                                        await safe_send_json({
+                                            "type": "live_audio",
+                                            "speaker": speaker_tag,
+                                            "data": b64_audio,
+                                            "sample_rate": 24000,
+                                        })
+
+                            if getattr(sc, "interrupted", False):
+                                await safe_send_json({"type": "live_interrupted", "speaker": speaker_tag})
+
+                            if getattr(sc, "turn_complete", False) or getattr(sc, "generation_complete", False):
+                                await safe_send_json({"type": "live_turn_complete", "speaker": speaker_tag})
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print(f"Gemini Live receive error ({speaker_tag}):", e)
+                        await safe_send_json({
+                            "type": "error",
+                            "message": f"Ngắt kết nối Gemini Live: {str(e)}"
+                        })
+
+            async def client_message_loop_live():
+                nonlocal play_gemini_audio
+                try:
+                    while not stop_event.is_set():
+                        message = await client_ws.receive()
+                        if message.get("type") == "websocket.disconnect":
+                            break
+                        if "bytes" in message and message["bytes"] and mic_live_session is not None:
+                            await mic_live_session.send_realtime_input(
+                                audio=types.Blob(data=message["bytes"], mime_type="audio/pcm;rate=16000")
+                            )
+                        elif "text" in message and message["text"]:
+                            data = json.loads(message["text"])
+                            if data.get("type") == "set_audio_output":
+                                play_gemini_audio = bool(data.get("enabled", False))
+                            elif data.get("type") == "stop":
+                                break
+                except WebSocketDisconnect:
+                    pass
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print("Client Live WS error:", e)
+                finally:
+                    stop_event.set()
+
+            async def forward_system_audio_live():
+                last_level_sent = 0.0
+                try:
+                    while not stop_event.is_set():
+                        try:
+                            pcm16, level = await asyncio.wait_for(capturer.queue.get(), timeout=0.2)
+                        except asyncio.TimeoutError:
+                            now = time.monotonic()
+                            if now - last_level_sent > 0.25:
+                                last_level_sent = now
+                                await safe_send_json({"type": "level", "source": "system", "level": 0.0})
+                            continue
+
+                        if sys_live_session is not None:
+                            await sys_live_session.send_realtime_input(
+                                audio=types.Blob(data=pcm16, mime_type="audio/pcm;rate=16000")
+                            )
+
+                        now = time.monotonic()
+                        if now - last_level_sent > 0.12:
+                            last_level_sent = now
+                            await safe_send_json({"type": "level", "source": "system", "level": round(level, 3)})
+                except Exception as e:
+                    if not stop_event.is_set():
+                        print("System audio Live error:", e)
+
+            tasks = [asyncio.create_task(client_message_loop_live())]
+            if sys_live_session is not None:
+                tasks.append(asyncio.create_task(forward_system_audio_live()))
+                tasks.append(asyncio.create_task(receive_live_loop(sys_live_session, "system")))
+            if mic_live_session is not None:
+                tasks.append(asyncio.create_task(receive_live_loop(mic_live_session, "mic")))
+
         # ==================== ENGINE A: DEEPGRAM STREAMING + GEMINI ====================
-        if use_deepgram:
+        elif use_deepgram:
+            prefix = f"Loa: {device_name.replace(' [Loopback]', '')}" if use_system else "Micro"
+            await safe_send_json({"type": "status", "message": f"{prefix} • Deepgram + Gemini", "engine": "deepgram"})
             dg_params = {
                 "model": "nova-2",
                 "language": dg_lang,
@@ -701,8 +906,14 @@ async def websocket_translate(client_ws: WebSocket):
                 tasks.append(asyncio.create_task(receive_deepgram_loop(dg_mic_ws, "mic")))
                 tasks.append(asyncio.create_task(keepalive_loop(dg_mic_ws)))
 
-        # ==================== ENGINE B: GEMINI NATIVE AUDIO (NO DEEPGRAM NEEDED!) ====================
+        # ==================== ENGINE B: GEMINI FLASH LITE VAD FALLBACK ====================
         else:
+            prefix = f"Loa: {device_name.replace(' [Loopback]', '')}" if use_system else "Micro"
+            await safe_send_json({
+                "type": "status",
+                "message": f"{prefix} • {GEMINI_MODEL} (dự phòng)",
+                "engine": "gemini_vad",
+            })
             utterance_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(maxsize=20)
             sys_vad = VADSegmenter()
             mic_vad = VADSegmenter()
@@ -848,6 +1059,11 @@ async def websocket_translate(client_ws: WebSocket):
         stop_event.set()
         if capturer is not None:
             capturer.stop()
+        for cm in live_cms:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
         for dg_ws in (dg_system_ws, dg_mic_ws):
             if dg_ws is not None:
                 try:

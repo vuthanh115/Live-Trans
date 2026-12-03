@@ -136,8 +136,8 @@
       <!-- Pane 2: AI Context Translation -->
       <section id="targetPane" class="flex-1 flex flex-col overflow-hidden bg-slate-900/20 min-h-0">
         <div class="px-4 md:px-5 py-2 border-b border-slate-800/80 flex items-center justify-between text-[11px] md:text-xs uppercase tracking-wider text-cyan-400 bg-slate-900/30 shrink-0">
-          <span>Bản dịch AI</span>
-          <span class="text-[10px] md:text-[11px] text-slate-500 normal-case">Gemini 3.5 Flash Lite</span>
+          <span>Bản dịch AI (Live)</span>
+          <span id="modelLabel" class="text-[10px] md:text-[11px] text-slate-500 normal-case">Gemini Live Translate</span>
         </div>
         <div id="targetFeed" class="flex-1 p-3.5 md:p-5 overflow-y-auto space-y-2.5 md:space-y-3"></div>
         <div class="px-4 md:px-5 py-2 bg-slate-900/60 border-t border-slate-800/80 min-h-[40px] md:min-h-[52px] flex items-center justify-between shrink-0 gap-2">
@@ -263,6 +263,9 @@
     let ws = null;
     let wsConfigSent = false;
     let audioContext = null;
+    let playbackCtx = null;
+    let nextPlayTime = 0;
+    let activeAudioSources = [];
     let mediaStream = null;
     let sourceNode = null;
     let silentGainNode = null;
@@ -272,7 +275,11 @@
     let wakeLock = null;
     let isRecording = false;
     let isStarting = false;
+    let activeEngine = "gemini_live";
     let lastFinalTime = 0;
+    let firstSourceDeltaTime = 0;
+    let activeSourceBubbles = {};
+    let activeTargetBubbles = {};
     let selectedAudioSource = isMobileDevice ? "mic" : "system";
     let wasapiSupported = true;
 
@@ -293,13 +300,72 @@
     const ttsToggleMobile = document.getElementById("ttsToggleMobile");
     const autoStartToggle = document.getElementById("autoStartToggle");
 
-    // Sync desktop & mobile TTS toggles
+    // Sync desktop & mobile TTS toggles + live-toggle Gemini 24kHz audio output
     function syncTTS(checked) {
       ttsToggle.checked = checked;
       ttsToggleMobile.checked = checked;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "set_audio_output", enabled: checked }));
+      }
+      if (!checked) {
+        clearPlaybackQueue();
+      } else {
+        ensurePlaybackContext();
+      }
     }
     ttsToggle.addEventListener("change", () => syncTTS(ttsToggle.checked));
     ttsToggleMobile.addEventListener("change", () => syncTTS(ttsToggleMobile.checked));
+
+    function ensurePlaybackContext() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!playbackCtx) {
+        playbackCtx = new AudioCtx({ sampleRate: 24000 });
+        nextPlayTime = playbackCtx.currentTime;
+      }
+      if (playbackCtx.state === "suspended") {
+        playbackCtx.resume().catch(() => {});
+      }
+    }
+
+    function clearPlaybackQueue() {
+      activeAudioSources.forEach(src => {
+        try { src.stop(); } catch (e) {}
+      });
+      activeAudioSources = [];
+      if (playbackCtx) {
+        nextPlayTime = playbackCtx.currentTime;
+      }
+    }
+
+    function playGeminiPCM24k(base64Data, sampleRate = 24000) {
+      if (!ttsToggle.checked || !base64Data) return;
+      ensurePlaybackContext();
+      const binary = atob(base64Data);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+
+      const int16 = new Int16Array(bytes.buffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 32768.0;
+      }
+
+      const audioBuffer = playbackCtx.createBuffer(1, float32.length, sampleRate);
+      audioBuffer.getChannelData(0).set(float32);
+
+      const source = playbackCtx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(playbackCtx.destination);
+
+      const startAt = Math.max(playbackCtx.currentTime + 0.02, nextPlayTime);
+      source.start(startAt);
+      nextPlayTime = startAt + audioBuffer.duration;
+      activeAudioSources.push(source);
+      source.onended = () => {
+        activeAudioSources = activeAudioSources.filter(s => s !== source);
+      };
+    }
 
     // Restore saved preferences
     document.getElementById("contextInput").value = localStorage.getItem("saydi_context") || "";
@@ -436,12 +502,12 @@
         const cfg = await res.json();
         const ready = cfg.gemini_configured;
         const keyStatusText = document.getElementById("keyStatusText");
-        keyStatusText.textContent = ready ? (cfg.deepgram_configured ? "API Key ✓" : "Gemini Audio ✓") : "Chưa có Key";
+        keyStatusText.textContent = ready ? (cfg.deepgram_configured ? "API Key ✓" : "Gemini Live ✓") : "Chưa có Key";
         keyStatusText.className = ready ? "text-emerald-400" : "text-amber-400";
 
         document.getElementById("dgKeyBadge").textContent = cfg.deepgram_configured
           ? `Đã lưu (${cfg.deepgram_masked})`
-          : "Tùy chọn (đang dùng Gemini Audio)";
+          : "Tùy chọn (đang dùng Gemini Live)";
         document.getElementById("geminiKeyBadge").textContent = cfg.gemini_configured
           ? `Đã lưu (${cfg.gemini_masked})`
           : "Chưa cấu hình";
@@ -589,7 +655,46 @@
       wrapper.appendChild(body);
       container.appendChild(wrapper);
       container.scrollTop = container.scrollHeight;
-      return wrapper;
+      return { wrapper, body, timeStr: time.textContent };
+    }
+
+    function appendStreamingDelta(map, container, delta, isTranslation, speaker) {
+      if (!delta) return;
+      if (!map[speaker]) {
+        const created = appendBubble(container, "", isTranslation, speaker);
+        created.wrapper.classList.add("ring-1", isTranslation ? "ring-cyan-500/40" : "ring-slate-700");
+        map[speaker] = created;
+      }
+      map[speaker].body.textContent += delta;
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function finalizeStreamingTurn(speaker) {
+      const srcObj = activeSourceBubbles[speaker];
+      const tgtObj = activeTargetBubbles[speaker];
+      const srcText = srcObj ? srcObj.body.textContent.trim() : "";
+      const tgtText = tgtObj ? tgtObj.body.textContent.trim() : "";
+      const timeStr = (tgtObj && tgtObj.timeStr) || (srcObj && srcObj.timeStr) ||
+        new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+      if (srcObj) {
+        srcObj.wrapper.classList.remove("ring-1", "ring-slate-700");
+        delete activeSourceBubbles[speaker];
+      }
+      if (tgtObj) {
+        tgtObj.wrapper.classList.remove("ring-1", "ring-cyan-500/40");
+        delete activeTargetBubbles[speaker];
+      }
+      if (srcText || tgtText) {
+        transcriptHistory.push({
+          time: timeStr,
+          speaker: speaker || "mic",
+          source: srcText,
+          translation: tgtText
+        });
+        saveTranscriptHistory();
+      }
+      firstSourceDeltaTime = 0;
     }
 
     function handleMicAudioChunk(buffer, rms) {
@@ -755,16 +860,19 @@
         }
       }
 
-      // Unlock iOS SpeechSynthesis if TTS enabled
-      if (ttsToggle.checked && "speechSynthesis" in window) {
-        try {
-          const u = new SpeechSynthesisUtterance("");
-          window.speechSynthesis.speak(u);
-        } catch (e) {}
+      // Unlock audio playback on iOS Safari inside user tap gesture
+      if (ttsToggle.checked) {
+        ensurePlaybackContext();
+        if ("speechSynthesis" in window) {
+          try {
+            const u = new SpeechSynthesisUtterance("");
+            window.speechSynthesis.speak(u);
+          } catch (e) {}
+        }
       }
 
       const [dgLang, sourceName] = document.getElementById("sourceLang").value.split("|");
-      const [, targetName, targetTTSLang] = document.getElementById("targetLang").value.split("|");
+      const [targetLangCode, targetName, targetTTSLang] = document.getElementById("targetLang").value.split("|");
       const devVal = speakerDeviceSelect.value;
 
       wsConfigSent = false;
@@ -776,10 +884,13 @@
           audio_source: selectedAudioSource,
           device_index: devVal === "" ? null : Number(devVal),
           dg_lang: dgLang,
+          target_lang_code: targetLangCode,
           source_lang: sourceName,
           target_lang: targetName,
           context: document.getElementById("contextInput").value,
-          glossary: document.getElementById("glossaryInput").value
+          glossary: document.getElementById("glossaryInput").value,
+          play_gemini_audio: ttsToggle.checked,
+          prefer_live: true
         }));
         wsConfigSent = true;
 
@@ -802,8 +913,34 @@
         const data = JSON.parse(event.data);
         if (data.type === "status") {
           activeDeviceInfo.textContent = data.message;
+          if (data.engine) activeEngine = data.engine;
+          if (data.model) {
+            const lbl = document.getElementById("modelLabel");
+            if (lbl) lbl.textContent = data.model;
+          }
         } else if (data.type === "level") {
           setLevelMeter(data.level * 100);
+        } else if (data.type === "live_source_delta") {
+          if (!firstSourceDeltaTime) firstSourceDeltaTime = performance.now();
+          appendStreamingDelta(activeSourceBubbles, sourceFeed, data.delta, false, data.speaker);
+          interimText.textContent = activeSourceBubbles[data.speaker].body.textContent;
+          interimText.classList.remove("italic", "text-slate-400");
+          interimText.classList.add("text-slate-200");
+        } else if (data.type === "live_translation_delta") {
+          if (firstSourceDeltaTime) {
+            const latency = Math.round(performance.now() - firstSourceDeltaTime);
+            latencyIndicator.textContent = `Độ trễ Live: ${latency} ms`;
+            firstSourceDeltaTime = 0;
+          }
+          appendStreamingDelta(activeTargetBubbles, targetFeed, data.delta, true, data.speaker);
+        } else if (data.type === "live_audio") {
+          playGeminiPCM24k(data.data, data.sample_rate || 24000);
+        } else if (data.type === "live_interrupted") {
+          clearPlaybackQueue();
+        } else if (data.type === "live_turn_complete") {
+          finalizeStreamingTurn(data.speaker);
+          interimText.textContent = "Đang lắng nghe liên tục...";
+          interimText.classList.add("italic", "text-slate-400");
         } else if (data.type === "interim") {
           const prefix = data.speaker === "mic" ? "[Mic] " : "[Loa] ";
           interimText.textContent = prefix + data.transcript + " ...";
@@ -864,6 +1001,12 @@
       isRecording = false;
       wsConfigSent = false;
       releaseWakeLock();
+      clearPlaybackQueue();
+      Object.keys(activeSourceBubbles).forEach(finalizeStreamingTurn);
+      Object.keys(activeTargetBubbles).forEach(finalizeStreamingTurn);
+      activeSourceBubbles = {};
+      activeTargetBubbles = {};
+      firstSourceDeltaTime = 0;
       setLevelMeter(0);
       if (workletSilentWatchdog) { clearTimeout(workletSilentWatchdog); workletSilentWatchdog = null; }
       if (workletNode) {
@@ -912,11 +1055,16 @@
       localStorage.setItem("saydi_glossary", gls);
 
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: "update_context",
-          context: ctx,
-          glossary: gls
-        }));
+        if (activeEngine === "gemini_live") {
+          stopLiveTranslation();
+          setTimeout(startLiveTranslation, 250);
+        } else {
+          ws.send(JSON.stringify({
+            type: "update_context",
+            context: ctx,
+            glossary: gls
+          }));
+        }
       }
       const btn = document.getElementById("applyContextBtn");
       btn.textContent = "✓ Đã lưu & cập nhật";
